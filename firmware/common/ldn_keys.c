@@ -6,6 +6,11 @@
 #include "esp_random.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
+#if CONFIG_UDS_LINK_PORT
+#include <string.h>
+#include "keys.h"
+#endif
 
 #define KEY_NAMESPACE "ldnkeys"
 
@@ -41,6 +46,9 @@ static bool have_key(int slot)
 
 bool ldn_keys_store(const char *name, const uint8_t value[16])
 {
+#if CONFIG_UDS_LINK_PORT
+    if (!strcmp(name, LDN_KEY_3DS)) return keys_store(UDS_KEY_SLOT_DATA, value) == ESP_OK;
+#endif
     int slot = slot_of(name);
     if (slot < 0) return false;
     nvs_handle_t h;
@@ -63,8 +71,20 @@ bool ldn_keys_supports(int protocol)
     return have_key(0) && have_key(1) && have_key(protocol == 1 ? 2 : 3);
 }
 
+bool ldn_keys_has_3ds(void)
+{
+#if CONFIG_UDS_LINK_PORT
+    return keys_present(UDS_KEY_SLOT_DATA);
+#else
+    return false;
+#endif
+}
+
 void ldn_keys_erase(void)
 {
+#if CONFIG_UDS_LINK_PORT
+    keys_erase();
+#endif
     nvs_handle_t h;
     if (nvs_open(KEY_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_erase_all(h);
@@ -192,7 +212,7 @@ bool ldn_decode_advertisement(const uint8_t *raw, size_t len, const uint8_t host
         if (size != 1280 || len != (size_t)(52 + 32 + size)) return false;
         static uint8_t plain[1312];
         pia_ctr(key, raw + 48, raw + 52, len - 52, plain);
-        uint8_t digest[32], material[1312];
+        uint8_t digest[32], material[72 + 1280];
         memcpy(material, raw + 12, 40);
         memset(material + 40, 0, 32);
         memcpy(material + 72, plain + 32, len - 52 - 32);

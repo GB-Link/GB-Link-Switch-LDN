@@ -155,8 +155,9 @@ export class EspDevice extends EventTarget {
     }
 
     // Binary mode, session id, device info. Opening the port can reset the chip, so the
-    // handshake is retried until the firmware has booted.
-    async attach(lastChance = true) {
+    // handshake is retried until the firmware has booted. A board in another of its modes
+    // (Game Boy and 3DS, or GB-Link Game Boy mode) restarts as the Switch bridge first.
+    async attach(lastChance = true, modeSet = false) {
         this.attached = false;
         this.attaching = true;
         try {
@@ -181,6 +182,15 @@ export class EspDevice extends EventTarget {
             this.session = ((Date.now() & 0x7fffffff) | 1) >>> 0;
             await this.command(`LDN_BEGIN ${this.session.toString(16).padStart(8, '0')}`, 2000, true);
             const info = await this.command('LDN_INFO', 2000, true);
+            const mode = info.map((line) => line.match(/^LDN_MODE (\S+)/)).find(Boolean)?.[1];
+            if (mode && mode.toUpperCase() !== 'LDN' && !modeSet) {
+                this.bannerSeen = false;
+                await this.command('LDN_MODE LDN', 4000, true);
+                if (this.bannerSeen) {
+                    await this.attach(lastChance, true);
+                    return;
+                }
+            }
             this.info = parseInfo(info.find((line) => line.startsWith('LDN_INFO')) ?? '');
             const boot = info.map((line) => line.match(/^LDN_BOOT reset=(\S+)/)).find(Boolean);
             if (this.info && boot) this.info.reset = boot[1];

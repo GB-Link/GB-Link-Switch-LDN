@@ -68,6 +68,7 @@ void ldn_wire_send_rfu(const uint8_t *frame, size_t length)
 }
 
 bool ldn_wire_active(void) { return active; }
+bool ldn_wire_between_frames(void) { return used == 0; }
 void ldn_wire_session(uint32_t value) { session = value; }
 void ldn_wire_enable(void)
 {

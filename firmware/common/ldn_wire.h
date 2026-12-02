@@ -5,6 +5,8 @@
 
 void ldn_wire_enable(void);
 bool ldn_wire_active(void);
+/* No part of a frame from the host is waiting for the rest. */
+bool ldn_wire_between_frames(void);
 void ldn_wire_session(uint32_t session);
 void ldn_wire_feed(uint8_t byte, void (*dispatch)(const char *));
 /* Frames from the host that arrived damaged and were dropped. */

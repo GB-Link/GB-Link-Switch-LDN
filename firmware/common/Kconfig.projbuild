@@ -78,13 +78,16 @@ config BRIDGE_HOST_MAX_TX_POWER
 config BRIDGE_GBA_VCC_GPIO
     int "GPIO sensing the link port's pin 1 through a divider (-1: none)"
     range -1 48
+    default 6 if IDF_TARGET_ESP32C6
     default -1
     help
         Pin 1 of the GBA's link port is 3.3 V while a GBA game runs and 5 V with a Game Boy
         or Game Boy Color cartridge. Wired through a divider to a GPIO with an ADC input, the
         bridge prints LDN_GBA_VCC at boot and whenever pin 1 changes between off, 3.3 V and
-        5 V. On the original ESP32 use an ADC1 pin (GPIO 32-39): ADC2 does not work while
-        Wi-Fi runs.
+        5 V, and 5 V at power-up starts the Game Boy and 3DS Virtual Console mode. GPIO6 on
+        the GB-Link Wireless Adapter board; on a XIAO ESP32-C6 that pin is an unconnected pad,
+        which the board recognises as not wired. On the original ESP32 use an ADC1 pin
+        (GPIO 32-39): ADC2 does not work while Wi-Fi runs.
 config BRIDGE_GBA_VCC_DIVIDER
     int "Pin 1 voltage per volt at the GPIO, in thousandths"
     range 1000 20000
@@ -92,4 +95,17 @@ config BRIDGE_GBA_VCC_DIVIDER
     help
         2000 for two equal resistors, such as 10 kilohm from pin 1 to the GPIO and 10 kilohm
         from the GPIO to GND.
+config BRIDGE_STATUS_LED_GPIO
+    int "GPIO driving the status LED (-1: none)"
+    range -1 48
+    default 15 if IDF_TARGET_ESP32C6
+    default -1
+    help
+        In the Game Boy and 3DS Virtual Console mode the LED blinks while the board looks for
+        its partner, stays lit for three seconds once the partner is there, and is off
+        otherwise. GPIO15 is the green LED on the GB-Link Wireless Adapter board and the user
+        LED on a XIAO ESP32-C6.
+config BRIDGE_STATUS_LED_ACTIVE_LOW
+    bool "The status LED lights when its GPIO is low"
+    default y
 endmenu

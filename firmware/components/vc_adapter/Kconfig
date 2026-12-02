@@ -1,0 +1,106 @@
+# VC-Adapter's options for its 3DS side, from firmware/esp32-uds-bridge/main/Kconfig.projbuild. Changes for GB-Link Switch
+# LDN are marked "GB-Link merge".
+menu "Game Boy and 3DS Virtual Console (VC-Adapter)"
+
+config UDS_WIFI_STATIC_RX_BUFFERS
+    int "3DS side: Wi-Fi static receive buffers"
+    range 2 32
+    default 10 if IDF_TARGET_ESP32S2
+    default 4 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32C3
+    default 16
+    help
+        The 3DS side starts Wi-Fi with its own buffer counts (radio.c, init_wifi_once). 16/64/64 is what the S3 has always used; the
+        classic ESP32 and the C3 get GB-Link Switch LDN's 4/16/16 for those chips, which has never been measured with a 3DS.
+
+config UDS_WIFI_DYNAMIC_RX_BUFFERS
+    int "3DS side: Wi-Fi dynamic receive buffers"
+    range 4 128
+    default 32 if IDF_TARGET_ESP32S2
+    default 16 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32C3
+    default 64
+
+config UDS_WIFI_DYNAMIC_TX_BUFFERS
+    int "3DS side: Wi-Fi dynamic transmit buffers"
+    range 4 128
+    default 32 if IDF_TARGET_ESP32S2
+    default 16 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32C3
+    default 64
+
+# GB-Link merge: also the ESP32-C6 (the GB-Link Wireless Adapter board), and on by default there.
+config UDS_LINK_PORT
+    bool "Game Boy link port wired to GPIOs (no GB-Link)"
+    depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C6
+    default y if IDF_TARGET_ESP32C6
+    default n
+    help
+        A GBA/GBC/Game Boy link port wired to this board through a level shifter, with no GB-Link: the board clocks the cartridge
+        itself, as the GB-Link's Pico would. With no host on USB and the 3DS key stored, the board runs the Game Boy wrapper on its
+        own; a host's HELLO takes the board back, and mGBA's uds-gblink-relay --port starts it with the log on the PC. The defaults
+        are the shared VC-Adapter / GB-Link pinout on a Seeed XIAO ESP32-S3: SC on D0, SI on D1, SO on D2, SD on D3. SI and SO are
+        named from this board's side, as on the GB-Link: this board's SI takes the console's SO, its SO feeds the console's SI. See
+        the README's "GBA link port". ESP32-S3 only: the VC-Adapter board is S3 hardware, and these pins clash on the other chips
+        (UART0 on the classic ESP32's GPIO1 and GPIO3, the XIAO C6's RF switch on GPIO3).
+        GB-Link merge: on the ESP32-C6 the defaults are the GB-Link Wireless Adapter board's (SC GPIO0, SI GPIO2, SO GPIO1,
+        SD GPIO21, pin 1 sensed on GPIO6), the same XIAO D0 to D3 positions; none of them is GPIO3.
+
+config UDS_LINK_PORT_SC_GPIO
+    int "GPIO for SC, the clock (port pin 5)"
+    depends on UDS_LINK_PORT
+    default 0 if IDF_TARGET_ESP32C6
+    default 1
+
+config UDS_LINK_PORT_SI_GPIO
+    int "GPIO for SI, this board's serial in (from the console's SO, port pin 2)"
+    depends on UDS_LINK_PORT
+    default 2
+
+config UDS_LINK_PORT_SO_GPIO
+    int "GPIO for SO, this board's serial out (to the console's SI, port pin 3)"
+    depends on UDS_LINK_PORT
+    default 1 if IDF_TARGET_ESP32C6
+    default 3
+
+config UDS_LINK_PORT_SD_GPIO
+    int "GPIO for SD (port pin 4), -1 for none"
+    depends on UDS_LINK_PORT
+    range -1 48
+    default 21 if IDF_TARGET_ESP32C6
+    default 4
+    help
+        Wired for the shared pinout, unused in a Game Boy's link (only GBA multiplayer uses SD): the pin is held as an input with no
+        pull, so it never drives the line.
+
+config UDS_LINK_PORT_SENSE_GPIO
+    int "ADC1 GPIO reading the port's VCC (pin 1) through a 1:2 divider, -1 for none"
+    depends on UDS_LINK_PORT
+    range -1 48
+    default 6 if IDF_TARGET_ESP32C6
+    default -1
+    help
+        Two equal resistors (100k each) from the port's VCC to GND, their middle to this pin (an ADC1 pin: GPIO1 to GPIO10 on the
+        ESP32-S3; the XIAO's D4 is GPIO5). With it the board knows whether a console is on the port and in GB/GBC mode (5 V) or
+        running a GBA game (3.3 V): it starts on its own only for a Game Boy, and stops when the console goes off. Without it the
+        board assumes a Game Boy is there.
+
+config UDS_LINK_PORT_CLOCK_HZ
+    int "Link clock while a byte goes out, in Hz"
+    depends on UDS_LINK_PORT
+    range 8192 1000000
+    default 262144
+    help
+        How fast the 8 bits of each byte are clocked (how often bytes go is the pacing below). 262144 is a Game Boy Color's fast serial
+        clock, well inside what a Game Boy takes as a slave, and makes a byte about 31 us. The GB-Link's Pico clocks at about 1 MHz.
+        8192, a Game Boy's own clock, makes a byte a millisecond: long enough that a cartridge re-arming its serial port in the
+        middle of one loses its place (the link port's first hardware run, before this setting).
+
+config UDS_LINK_PORT_PACE_US
+    int "Extra wait after each byte while roles are chosen and data is exchanged, in microseconds"
+    depends on UDS_LINK_PORT
+    range 0 20000
+    default 2500
+    help
+        The gaps between bytes were measured with a GB-Link, where each byte also made a round trip through a PC (about 2.5 ms): the
+        cartridge got about 3 ms between bytes, and trades worked. The link port has no round trip, so this stands in for it, keeping
+        the gaps a cartridge has been seen to keep up with. The idle, sync and menu loops keep their 12.6 ms period either way.
+
+endmenu

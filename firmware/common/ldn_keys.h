@@ -29,7 +29,13 @@ typedef struct
 } ldn_network_t;
 
 /* Store one named 16-byte key. False if the name is unknown. */
+/* The 3DS key the Game Boy and 3DS Virtual Console mode needs: AES key slot 0x2D's normal key,
+   under the name Azahar's aes_keys.txt gives it. Kept by VC-Adapter's key store, on boards
+   built with the link port (CONFIG_UDS_LINK_PORT). */
+#define LDN_KEY_3DS "slot0x2DKeyN"
 bool ldn_keys_store(const char *name, const uint8_t value[16]);
+/* The 3DS key is stored: always false on a board without the Virtual Console mode. */
+bool ldn_keys_has_3ds(void);
 /* Key presence only. Values are never returned. */
 void ldn_keys_status(bool *kek, bool *gen, bool *master00, bool *master12);
 bool ldn_keys_supports(int protocol);

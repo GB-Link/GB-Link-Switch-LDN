@@ -25,6 +25,7 @@ idf_component_register(
     SRCS ${BRIDGE_SOURCES} ${link_select} ${chip_sources}
     INCLUDE_DIRS "." "${BRIDGE_COMMON}"
     REQUIRES ${BRIDGE_REQUIRES} ${chip_requires} rfu_adapter
+    LDFRAGMENTS "linker.lf"
     WHOLE_ARCHIVE
 )
 

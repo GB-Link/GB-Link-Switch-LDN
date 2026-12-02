@@ -1,0 +1,16 @@
+# The Switch side's static data in one block, between _ldn_bridge_bss_start and _ldn_bridge_bss_end, as in VC-Adapter's merged
+# firmware. In the Game Boy and 3DS Virtual Console mode the Switch side never runs and the block is handed to the heap
+# (common/vc_mode.c), which that mode's Wi-Fi needs. The files that mode keeps running keep their data outside the block: its
+# own start-up and console, the console's binary framing, the USB or UART transport, the mode switch and the GB-Link
+# Game Boy mode it can hand over to.
+[mapping:ldn_bridge]
+archive: libmain.a
+entries:
+    * (default);
+        bss->dram0_bss SURROUND(ldn_bridge_bss)
+    vc_mode (default)
+    ldn_wire (default)
+    transport_usb_serial_jtag (default)
+    transport_uart (default)
+    board_mode (default)
+    gbl_link (default)

@@ -15,6 +15,10 @@
 #include "ldn_wire.h"
 #include "pico_link.h"
 #include "ldn_keys.h"
+#include "gba_vcc.h"
+#include "board_mode.h"
+#include "gbl_link.h"
+#include "vc_mode.h"
 #include "pia_bridge.h"
 #include "trade_shim.h"
 #include "esp_timer.h"
@@ -62,8 +66,9 @@ void ldn_control_sniff(const unsigned char *frame, size_t length)
 }
 
 /* Why the chip last started, for the host: a brownout restart means its supply dipped. */
-static const char *reset_name(esp_reset_reason_t reason)
+const char *ldn_control_reset_name(void)
 {
+    const esp_reset_reason_t reason = esp_reset_reason();
     switch (reason) {
     case ESP_RST_POWERON: return "power-on";
     case ESP_RST_EXT: return "external";
@@ -162,6 +167,43 @@ static int nibble(char c)
     return -1;
 }
 
+/* Key provisioning, in either mode. Values go straight to NVS and are never echoed, logged
+   or returned; only which names are present is visible. */
+bool ldn_control_key_command(const char *line)
+{
+    if (!strncmp(line, "LDN_KEY ", 8)) {
+        char name[40]; char hex[40];
+        if (sscanf(line + 8, "%39s %39s", name, hex) != 2 || strlen(hex) != 32) {
+            printf("LDN_KEY_BAD format\n"); return true;
+        }
+        uint8_t value[16];
+        for (int i = 0; i < 16; ++i) {
+            int hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
+            if (hi < 0 || lo < 0) { memset(hex, 0, sizeof(hex)); printf("LDN_KEY_BAD hex\n"); return true; }
+            value[i] = (uint8_t)(hi << 4 | lo);
+        }
+        const bool ok = ldn_keys_store(name, value);
+        memset(value, 0, sizeof(value));
+        memset(hex, 0, sizeof(hex));
+        printf(ok ? "LDN_KEY_OK %s\n" : "LDN_KEY_BAD name\n", name);
+        return true;
+    }
+    if (!strcmp(line, "LDN_KEYS")) {
+        bool kek = false, gen = false, m00 = false, m12 = false;
+        ldn_keys_status(&kek, &gen, &m00, &m12);
+#if CONFIG_UDS_LINK_PORT
+        printf("LDN_KEYS kek=%d gen=%d master00=%d master12=%d protocol1=%d protocol3=%d %s=%d\n",
+               kek, gen, m00, m12, ldn_keys_supports(1), ldn_keys_supports(3), LDN_KEY_3DS, ldn_keys_has_3ds());
+#else
+        printf("LDN_KEYS kek=%d gen=%d master00=%d master12=%d protocol1=%d protocol3=%d\n",
+               kek, gen, m00, m12, ldn_keys_supports(1), ldn_keys_supports(3));
+#endif
+        return true;
+    }
+    if (!strcmp(line, "LDN_KEYS_ERASE")) { ldn_keys_erase(); printf("LDN_KEYS_ERASED\n"); return true; }
+    return false;
+}
+
 static void emit_line(const char *line) { printf("%s\n", line); }
 static bool s_dumping_log;
 
@@ -201,33 +243,20 @@ static void command(const char *line)
         pico_link_start();
         printf("LDN_PICO_STARTED\n"); return;
     }
-    /* Key provisioning. Values go straight to NVS and are never echoed, logged or
-       returned; only which names are present is visible. */
-    if (!strncmp(line, "LDN_KEY ", 8)) {
-        char name[40]; char hex[40];
-        if (sscanf(line + 8, "%39s %39s", name, hex) != 2 || strlen(hex) != 32) {
-            printf("LDN_KEY_BAD format\n"); return;
+    if (!strcmp(line, "LDN_MODE")) { printf("LDN_MODE LDN\n"); return; }
+    if (!strncmp(line, "LDN_MODE ", 9)) {
+        board_mode_t mode;
+        if (!board_mode_parse(line + 9, &mode)) { printf("LDN_ERROR UNKNOWN_MODE\n"); return; }
+        if (mode == BOARD_MODE_LDN) { printf("LDN_MODE LDN\n"); return; }
+        if (mode == BOARD_MODE_WA || !vc_mode_supported()) {   /* WA: not yet */
+            printf("LDN_ERROR MODE_UNAVAILABLE %s\n", board_mode_name(mode)); return;
         }
-        uint8_t value[16];
-        for (int i = 0; i < 16; ++i) {
-            int hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
-            if (hi < 0 || lo < 0) { printf("LDN_KEY_BAD hex\n"); return; }
-            value[i] = (uint8_t)(hi << 4 | lo);
-        }
-        const bool ok = ldn_keys_store(name, value);
-        memset(value, 0, sizeof(value));
-        memset(hex, 0, sizeof(hex));
-        printf(ok ? "LDN_KEY_OK %s\n" : "LDN_KEY_BAD name\n", name);
-        return;
+        /* The Game Boy mode needs neither the radio nor the Switch side's memory: it starts
+           in place. The 3DS mode takes that memory, so it starts afresh. */
+        if (mode == BOARD_MODE_GB) { printf("LDN_MODE GB\n"); gbl_request_gb(); return; }
+        board_mode_restart_into(mode);
     }
-    if (!strcmp(line, "LDN_KEYS")) {
-        bool kek = false, gen = false, m00 = false, m12 = false;
-        ldn_keys_status(&kek, &gen, &m00, &m12);
-        printf("LDN_KEYS kek=%d gen=%d master00=%d master12=%d protocol1=%d protocol3=%d\n",
-               kek, gen, m00, m12, ldn_keys_supports(1), ldn_keys_supports(3));
-        return;
-    }
-    if (!strcmp(line, "LDN_KEYS_ERASE")) { ldn_keys_erase(); printf("LDN_KEYS_ERASED\n"); return; }
+    if (ldn_control_key_command(line)) return;
     if (!strcmp(line, "LDN_BRIDGE_START")) { pia_bridge_start(); printf("LDN_BRIDGE_STARTED\n"); return; }
     if (!strcmp(line, "LDN_BRIDGE_STOP")) { pia_bridge_stop(); printf("LDN_BRIDGE_STOPPED\n"); return; }
     if (!strcmp(line, "LDN_SHIM_LOG")) { trade_shim_dump_begin(); s_dumping_log = true; return; }
@@ -316,7 +345,9 @@ static void command(const char *line)
     if (!strcmp(line, "LDN_INFO")) {
         printf("LDN_INFO frlg-ldn-bridge %s chip=%s transport=%s\n", BRIDGE_VERSION, CONFIG_IDF_TARGET,
                bridge_transport_name());
-        printf("LDN_BOOT reset=%s\n", reset_name(esp_reset_reason()));
+        printf("LDN_BOOT reset=%s\n", ldn_control_reset_name());
+        printf("LDN_MODE LDN\n");
+        gba_vcc_report();
         return;
     }
     if (!strcmp(line, "LDN_RF")) {
@@ -426,6 +457,7 @@ void ldn_control_poll(void)
     int n = bridge_transport_read(bytes, sizeof(bytes));
     if (n > 0) s_console_us = esp_timer_get_time();
     for (int i = 0; i < n; ++i) {
+        if (gbl_feed(bytes[i], ldn_wire_active() ? ldn_wire_between_frames() : used == 0)) continue;
         if (ldn_wire_active()) { ldn_wire_feed(bytes[i], command); continue; }
         if (bytes[i] == '\r') continue;
         if (bytes[i] == '\n') {

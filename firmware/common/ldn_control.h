@@ -13,6 +13,11 @@ void ldn_control_set_action_handler(void (*handler)(const uint8_t source[6], con
 bool ldn_control_connected(void);
 /* Milliseconds since the console last delivered bytes; INT64_MAX before any. */
 int64_t ldn_control_console_age_ms(void);
+/* LDN_KEY, LDN_KEYS and LDN_KEYS_ERASE, for either mode's console: true when the line was
+   one of them (and has been answered). */
+bool ldn_control_key_command(const char *line);
+/* Why the chip last started (LDN_BOOT reset=...). */
+const char *ldn_control_reset_name(void);
 void ldn_control_mac(uint8_t out[6]);
 /* Firmware version reported by LDN_INFO. */
 #define BRIDGE_VERSION "2.2.4"
