@@ -59,6 +59,7 @@ struct UDSCable {
 	struct UDSUnitPort port;
 
 	bool discardFirst; // the host's first unit (EF) is not a transfer
+	uint8_t firstUnit; // GB-Link merge: the unit at index -2001 that udsCableBegin sends: UDS_CABLE_FIRST_UNIT, or a host's EF
 	bool busy; // a sync or menu exchange is under way: transfers are not paired
 
 	bool txPending; // a transfer is waiting for the peer's unit
@@ -92,6 +93,8 @@ void udsCableInit(struct UDSCable* cable, const struct UDSUnitPort* port);
 
 // The link has just come up: sends the first unit and arranges for the host's to be discarded.
 void udsCableBegin(struct UDSCable* cable);
+// GB-Link merge: the first unit udsCableBegin sends (as host, EF: its Start). udsCableInit sets UDS_CABLE_FIRST_UNIT.
+void udsCableSetFirstUnit(struct UDSCable* cable, uint8_t unit);
 // The high nybble of the syncs' bytes for the syncs that follow (60 by default).
 void udsCableSetSyncHigh(struct UDSCable* cable, uint8_t high);
 

@@ -60,8 +60,8 @@ static void wrapper_send(uint8_t type, uint8_t seq, const uint8_t *payload, size
 
 static const char *stage_name(uint8_t stage)
 {
-    static const char *const kNames[] = {"scanning", "joining", "joined", "setup", "closed", "cable-down", "roles",
-                                         "linked",   "sync",    "menu",   "data",  "waiting", "answered"};
+    static const char *const kNames[] = {"scanning", "joining", "joined", "setup",    "closed",   "cable-down", "roles",
+                                         "linked",   "sync",    "menu",   "data",     "waiting",  "answered",   "hosting"};
     return stage < sizeof(kNames) / sizeof(kNames[0]) ? kNames[stage] : "?";
 }
 
@@ -84,8 +84,8 @@ static void report_status(const gbwrap_status_t *status)
     else printf("VC_STATUS %s ch=%u gen=%u\n", stage_name(now.stage), now.channel, now.gen);
 }
 
-/* The LED: off until the cartridge has talked to its receptionist, blinking while the board looks for its partner and connects,
-   then lit for a few seconds once the session is up. */
+/* The LED: off until the cartridge has talked to its receptionist, blinking while the board looks for its partner, hosts a room
+   for one, or connects, then lit for a few seconds once the session is up. */
 static status_led_t led_state(const gbwrap_status_t *status)
 {
     if (!status->active) return STATUS_LED_OFF;

@@ -101,6 +101,7 @@ struct UDSWire {
 	bool cartPress;
 	bool menuEra; // from the menu's start until its leftovers have been read: the 3DS's Dx units are tracked
 	bool echoWanted; // the menu ended and the echo is armed once the debt is paid, if the 3DS pressed and the cartridge did not
+	uint32_t menuEndMs; // GB-Link merge: when the menu ended (the echo's debt must be paid soon after, see udsWirePoll)
 	bool cartEcho; // also echo the other way (udsWireSetCartEcho): the cartridge pressed and the 3DS had not taken its choice
 	uint8_t menuCart; // the cartridge's selection with A or B pressed, for that echo
 

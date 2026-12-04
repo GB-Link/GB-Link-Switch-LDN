@@ -44,6 +44,11 @@ void udsCableInit(struct UDSCable* cable, const struct UDSUnitPort* port) {
 	cable->port = *port;
 	cable->syncNybble = -1;
 	cable->syncHigh = 0x60;
+	cable->firstUnit = UDS_CABLE_FIRST_UNIT; // GB-Link merge
+}
+
+void udsCableSetFirstUnit(struct UDSCable* cable, uint8_t unit) { // GB-Link merge
+	cable->firstUnit = unit;
 }
 
 void udsCableSetSyncHigh(struct UDSCable* cable, uint8_t high) {
@@ -52,9 +57,9 @@ void udsCableSetSyncHigh(struct UDSCable* cable, uint8_t high) {
 
 void udsCableBegin(struct UDSCable* cable) {
 	cable->discardFirst = true;
-	_queue(cable, UDS_CABLE_FIRST_UNIT);
+	_queue(cable, cable->firstUnit); // GB-Link merge: firstUnit
 	_flush(cable);
-	_trace(cable, "link up: first unit %02X sent", UDS_CABLE_FIRST_UNIT);
+	_trace(cable, "link up: first unit %02X sent", cable->firstUnit);
 }
 
 bool udsCableLost(struct UDSCable* cable) {

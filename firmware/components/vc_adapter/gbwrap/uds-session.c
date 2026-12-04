@@ -11,12 +11,47 @@
 #define SILENCE_MS 10000
 #define SETUP_FALLBACK_MS 1500
 #define TICKS_PER_SECOND 268111856ULL
+// GB-Link merge: the host's side (PokeUDS pokeuds/vc/session.py).
+#define HELLO_MS 500
+#define HOST_KEEPALIVE_MS 4000
+#define SYSTEM_DATA_MS 10000
+#define SYSTEM_RESEND_MS 250 // the host re-sends its system data until the joiner acks it (Azahar's hosting VC)
 
 enum {
 	SLOT_STATION_INFO,
 	SLOT_PROFILE,
 	SLOT_JOIN_REQUEST,
+	SLOT_MESH_STATE = SLOT_JOIN_REQUEST + 1, // GB-Link merge: the host's, in the spare slot
+	SLOT_COUNT,
 };
+
+// GB-Link merge: the retail host's mesh state and system data (VC Red, 3DS XL; the capture of 2026-10-04, as PokeUDS replays them):
+// the station tables for host station 1 and joiner station 2. The mesh state's last four bytes are its setup sequence; the system
+// data's stream indexes (offset 8) are filled in per message.
+static const uint8_t kMeshState[128] = {
+	0x02, 0x02, 0x00, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	0x00, 0x00,
+};
+static const uint8_t kSystemData[148] = {
+	0x00, 0x03, 0x00, 0x7c, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xf8, 0x2f, 0xff, 0xff, 0xf8, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+	0x00,
+};
+
+// GB-Link merge: the other side's station id, where the joiner's code addressed the host.
+static uint32_t _peerId(const struct UDSSession* session) {
+	return session->config.host ? UDS_ID_JOINER : UDS_ID_HOST;
+}
 
 static void _put32(uint8_t* p, uint32_t v) {
 	p[0] = v >> 24;
@@ -88,7 +123,7 @@ static void _beginPia(struct UDSSession* session, uint32_t nowMs, uint8_t* frame
 		pia.connectionId = session->config.connectionId;
 		pia.packetId = ++session->packetId;
 	} else {
-		pia.connectionId = UDS_STATION_JOINER;
+		pia.connectionId = session->config.host ? 0 : UDS_STATION_JOINER; // GB-Link merge: a host's setup frames carry 0
 		pia.packetId = 0;
 	}
 	pia.clock = nowMs - session->startMs;
@@ -139,7 +174,7 @@ static void _sendSequenceAck(struct UDSSession* session, uint32_t nowMs, uint32_
 static void _sendRecordAck(struct UDSSession* session, uint32_t nowMs, uint8_t protocol, uint8_t reliable, int32_t ack) {
 	uint8_t payload[24] = { 0 };
 	_put32(&payload[12], (uint32_t) ack);
-	_sendMessage(session, nowMs, protocol, 0, reliable, UDS_ID_HOST, payload, sizeof(payload));
+	_sendMessage(session, nowMs, protocol, 0, reliable, _peerId(session), payload, sizeof(payload)); // GB-Link merge: _peerId
 }
 
 // The record a Game Boy VC sends on the system stream as its game leaves the room (seen from a Gen 2 host): the stream's 12-byte record header,
@@ -149,11 +184,33 @@ void udsSessionSendLeave(struct UDSSession* session, uint32_t nowMs) {
 	uint8_t payload[36] = { 0 };
 	payload[1] = 0x03;
 	payload[3] = 0x0C;
-	_put32(&payload[8], (uint32_t) UDS_FIRST_INDEX);
-	_put32(&payload[12], (uint32_t) session->systemNext);
+	if (session->config.host) { // GB-Link merge: a host's record goes on in its own system stream
+		_put32(&payload[8], (uint32_t) session->systemNext++);
+		_put32(&payload[12], (uint32_t) session->peerSystemNext);
+	} else {
+		_put32(&payload[8], (uint32_t) UDS_FIRST_INDEX);
+		_put32(&payload[12], (uint32_t) session->systemNext);
+	}
 	payload[24] = 0x10;
 	payload[35] = 0x01;
-	_sendMessage(session, nowMs, UDS_PROTOCOL_SYSTEM, 0, 1, UDS_ID_HOST, payload, sizeof(payload));
+	_sendMessage(session, nowMs, UDS_PROTOCOL_SYSTEM, 0, 1, _peerId(session), payload, sizeof(payload)); // GB-Link merge: _peerId
+}
+
+// GB-Link merge: the host's system data, at the next index or again at `index`.
+static void _sendSystemData(struct UDSSession* session, uint32_t nowMs, bool again) {
+	uint8_t payload[sizeof(kSystemData)];
+	memcpy(payload, kSystemData, sizeof(payload));
+	int32_t index = again ? session->systemSent : session->systemNext++;
+	_put32(&payload[8], (uint32_t) index);
+	_put32(&payload[12], (uint32_t) UDS_FIRST_INDEX);
+	session->systemSent = index;
+	session->systemSentValid = true;
+	session->lastSystemSendMs = nowMs;
+	_sendMessage(session, nowMs, UDS_PROTOCOL_SYSTEM, 0, 1, _peerId(session), payload, sizeof(payload));
+}
+
+bool udsSessionReadyToStart(const struct UDSSession* session) {
+	return session->config.host && session->state == UDS_STATE_JOINED && (int32_t) (session->systemAcked - UDS_FIRST_INDEX) > 0;
 }
 
 // Setup messages (station info, profile, join request)
@@ -174,8 +231,8 @@ static void _queueStationInfo(struct UDSSession* session) {
 	message->payload[0] = 0x01;
 	message->payload[1] = session->config.connectionId;
 	message->payload[2] = 0x05;
-	message->payload[3] = 0x00; // the host flag: 01 only in the host's
-	message->payload[11] = UDS_ID_JOINER;
+	message->payload[3] = session->config.host ? 0x01 : 0x00; // the host flag: 01 only in the host's (GB-Link merge)
+	message->payload[11] = session->config.host ? UDS_ID_HOST : UDS_ID_JOINER; // GB-Link merge
 }
 
 static void _queueProfile(struct UDSSession* session) {
@@ -202,15 +259,24 @@ static void _queueJoinRequest(struct UDSSession* session) {
 	message->payload[11] = UDS_ID_JOINER;
 }
 
+// GB-Link merge: the host's mesh state, its answer to the join request.
+static void _queueMeshState(struct UDSSession* session) {
+	struct UDSSetupMessage* message = _queueSetup(session, SLOT_MESH_STATE, UDS_PROTOCOL_SYSTEM, sizeof(kMeshState));
+	memcpy(message->payload, kMeshState, sizeof(kMeshState) - 4);
+}
+
 static void _sendSetup(struct UDSSession* session, uint32_t nowMs, struct UDSSetupMessage* message) {
 	message->everSent = true;
 	message->lastSent = nowMs;
+	if (message == &session->setup[SLOT_MESH_STATE]) {
+		session->piaNumbered = true; // GB-Link merge: the host's mesh-state frame is its first numbered one
+	}
 	_sendMessage(session, nowMs, message->protocol, 0, 0, UDS_ID_BROADCAST, message->payload, message->length);
 }
 
 static void _pumpSetup(struct UDSSession* session, uint32_t nowMs) {
 	int i;
-	for (i = 0; i < 3; ++i) {
+	for (i = 0; i < SLOT_COUNT; ++i) { // GB-Link merge: SLOT_COUNT, for the host's mesh state
 		struct UDSSetupMessage* message = &session->setup[i];
 		if (!message->used || message->acked) {
 			continue;
@@ -238,7 +304,7 @@ static bool _handledSequence(struct UDSSession* session, uint32_t sequence) {
 
 static void _onSequenceAck(struct UDSSession* session, uint32_t sequence) {
 	int i;
-	for (i = 0; i < 3; ++i) {
+	for (i = 0; i < SLOT_COUNT; ++i) { // GB-Link merge: SLOT_COUNT
 		if (session->setup[i].used && session->setup[i].sequence == sequence) {
 			session->setup[i].acked = true;
 		}
@@ -253,6 +319,12 @@ static void _joined(struct UDSSession* session, uint32_t nowMs) {
 		return;
 	}
 	session->state = UDS_STATE_JOINED;
+	if (session->config.host) { // GB-Link merge: a host starts its system stream; its pings start with it
+		session->lastPingMs = nowMs;
+		session->lastSystemMs = nowMs;
+		_sendSystemData(session, nowMs, false);
+		return;
+	}
 	// The host only acknowledges the profile once it carries the assigned index; the setup timer sends it again.
 	// Ping and clock sync begin right behind the acknowledgement of the mesh state.
 	session->lastPingMs = nowMs;
@@ -266,7 +338,7 @@ static void _sendPing(struct UDSSession* session, uint32_t nowMs) {
 	uint64_t ticks = _ticks(session, nowMs);
 	_put32(&payload[8], ticks >> 32);
 	_put32(&payload[12], ticks);
-	_sendMessage(session, nowMs, UDS_PROTOCOL_PING, 0, 0, UDS_ID_HOST, payload, sizeof(payload));
+	_sendMessage(session, nowMs, UDS_PROTOCOL_PING, 0, 0, _peerId(session), payload, sizeof(payload)); // GB-Link merge: _peerId
 }
 
 static void _sendClockSync(struct UDSSession* session, uint32_t nowMs) {
@@ -340,18 +412,38 @@ static void _onMessage(struct UDSSession* session, uint32_t nowMs, const struct 
 		if (m->subtype == UDS_SUBTYPE_CLOCK_SYNC && m->length == 16) {
 			// The response to our request: our tick back, then the host's session clock. The header clocks already
 			// give the same estimate, so nothing more is needed.
+			static const uint8_t kZero[8];
+			if (session->config.host && !memcmp(&p[8], kZero, 8)) { // GB-Link merge: a joiner's request, answered
+				uint8_t reply[16] = { 0 };
+				memcpy(reply, p, 8);
+				_put32(&reply[12], nowMs - session->startMs);
+				_sendMessage(session, nowMs, UDS_PROTOCOL_SYSTEM, UDS_SUBTYPE_CLOCK_SYNC, 0, _peerId(session), reply, sizeof(reply));
+			}
+		} else if (session->config.host && m->reliable && m->length == 24 && !p[0] && !p[1]) {
+			// GB-Link merge: the joiner's ack of our system stream
+			int32_t ack = (int32_t) _get32(&p[12]);
+			if ((int32_t) (ack - session->systemAcked) > 0) {
+				session->systemAcked = ack;
+			}
+		} else if (session->config.host && m->length == 16 && p[0] == 0x01 && p[1] == UDS_STATION_UNASSIGNED) {
+			// GB-Link merge: the joiner's join request
+			uint32_t sequence = _get32(&p[12]);
+			_handledSequence(session, sequence);
+			session->peerJoinRequest = true;
+			_sendSequenceAck(session, nowMs, sequence);
 		} else if (m->reliable && m->length >= 16 && p[1] == 0x03) {
 			int32_t index = (int32_t) _get32(&p[8]);
-			if (index == session->systemNext) {
-				++session->systemNext;
+			int32_t* next = session->config.host ? &session->peerSystemNext : &session->systemNext; // GB-Link merge
+			if (index == *next) {
+				++*next;
 			}
-			_sendRecordAck(session, nowMs, UDS_PROTOCOL_SYSTEM, 1, session->systemNext);
+			_sendRecordAck(session, nowMs, UDS_PROTOCOL_SYSTEM, 1, *next);
 			if (m->length == 36) {
 				// The station table is the 148-byte record, every 10 s. A short one is new: the host's VC sends it as its game leaves the
 				// room, and then waits for the partner to leave too.
 				session->hostLeaving = true;
 			}
-		} else if (m->length == 128 && p[0] == 0x02 && p[1] == 0x02) {
+		} else if (!session->config.host && m->length == 128 && p[0] == 0x02 && p[1] == 0x02) { // GB-Link merge: !host
 			uint32_t sequence = _get32(&p[m->length - 4]);
 			_handledSequence(session, sequence);
 			// The mesh state assigns the joiner's index; the acknowledgement of it already carries index 01.
@@ -403,10 +495,15 @@ static void _sendUnits(struct UDSSession* session, uint32_t nowMs, int32_t first
 			uint8_t payload[36];
 			struct UDSUnit unit = { .index = index, .ack = session->recvNext, .byte = session->sendRing[slot].byte };
 			memcpy(unit.roleFlags, session->config.gameRoleFlags, 3);
+			if (session->config.host) { // GB-Link merge: the host's first unit (EF, its Start) is flagged FE 00 00, the rest 00 00 00
+				memset(unit.roleFlags, 0, 3);
+				unit.roleFlags[0] = index == UDS_FIRST_INDEX ? 0xFE : 0x00;
+				unit.value = session->config.unitValue;
+			}
 			udsUnitEncode(payload, &unit);
 			struct UDSMessage message = {
 				.sender = session->stationIndex,
-				.destination = UDS_ID_HOST,
+				.destination = _peerId(session), // GB-Link merge: _peerId
 				.protocol = UDS_PROTOCOL_GAME,
 				.length = sizeof(payload),
 				.payload = payload,
@@ -433,9 +530,11 @@ void udsSessionInit(struct UDSSession* session, const struct UDSSessionConfig* c
 	session->send = send;
 	session->context = context;
 	session->state = UDS_STATE_IDLE;
-	session->stationIndex = UDS_STATION_UNASSIGNED;
+	session->stationIndex = config->host ? UDS_STATION_HOST : UDS_STATION_UNASSIGNED; // GB-Link merge: a host is station 00
 	session->nextSequence = config->sequenceBase;
+	session->systemAcked = UDS_FIRST_INDEX; // GB-Link merge
 	session->systemNext = UDS_FIRST_INDEX;
+	session->peerSystemNext = UDS_FIRST_INDEX; // GB-Link merge
 	session->sendNext = UDS_FIRST_INDEX;
 	session->sendAcked = UDS_FIRST_INDEX;
 	session->sendFlushed = UDS_FIRST_INDEX;
@@ -446,6 +545,13 @@ void udsSessionStart(struct UDSSession* session, uint32_t nowMs) {
 	session->startMs = nowMs;
 	session->lastTxMs = nowMs;
 	session->lastRxMs = nowMs;
+	if (session->config.host) { // GB-Link merge: the host speaks first, with a hello every HELLO_MS until it is answered
+		session->state = UDS_STATE_SETUP;
+		session->setupStartMs = nowMs;
+		session->lastHelloMs = nowMs;
+		uint8_t hello[UDS_HELLO_SIZE];
+		_sendFrame(session, nowMs, hello, udsBuildHello(hello, session->config.unitValue ^ (uint32_t) session->config.tickBase));
+	}
 }
 
 static void _beginSetup(struct UDSSession* session, uint32_t nowMs) {
@@ -468,7 +574,16 @@ void udsSessionReceive(struct UDSSession* session, uint32_t nowMs, const uint8_t
 		return;
 	}
 	switch (parsed.kind) {
+	case UDS_FRAME_HELLO_REPLY: // GB-Link merge: the joiner's answer to our hello
+		if (session->config.host) {
+			session->helloAnswered = true;
+			session->lastRxMs = nowMs;
+		}
+		return;
 	case UDS_FRAME_HELLO: {
+		if (session->config.host) { // GB-Link merge: only a host's hello is answered
+			return;
+		}
 		session->sawHello = true;
 		uint8_t reply[UDS_HELLO_REPLY_SIZE];
 		udsBuildHelloReply(reply);
@@ -493,7 +608,9 @@ void udsSessionReceive(struct UDSSession* session, uint32_t nowMs, const uint8_t
 	session->hostClock = parsed.pia.clock;
 	session->hostClockMs = nowMs;
 	session->haveHostClock = true;
-	_beginSetup(session, nowMs);
+	if (!session->config.host) { // GB-Link merge: a host is in its setup from the start
+		_beginSetup(session, nowMs);
+	}
 	size_t pos = 0;
 	struct UDSMessage message;
 	while (udsMessageNext(&parsed, &pos, &message)) {
@@ -501,12 +618,29 @@ void udsSessionReceive(struct UDSSession* session, uint32_t nowMs, const uint8_t
 	}
 	int pong;
 	for (pong = 0; pong < session->pendingPongs; ++pong) {
-		_sendMessage(session, nowMs, UDS_PROTOCOL_PING, 0, 0, UDS_ID_HOST, session->pendingPong[pong], 16);
+		_sendMessage(session, nowMs, UDS_PROTOCOL_PING, 0, 0, _peerId(session), session->pendingPong[pong], 16); // GB-Link merge
 	}
 	session->pendingPongs = 0;
 	if (session->ackOwed && session->state == UDS_STATE_JOINED) {
 		_sendRecordAck(session, nowMs, UDS_PROTOCOL_GAME, 0, session->recvNext);
 		session->ackOwed = false;
+	}
+	// GB-Link merge: a host answers each of the joiner's setup messages in turn, and is joined once its mesh state is acked.
+	if (session->config.host && session->state == UDS_STATE_SETUP) {
+		if (session->hostStationInfo && !session->setup[SLOT_STATION_INFO].used) {
+			_queueStationInfo(session);
+		}
+		if (session->hostProfile && !session->setup[SLOT_PROFILE].used) {
+			_queueProfile(session);
+		}
+		if (session->peerJoinRequest && !session->setup[SLOT_MESH_STATE].used) {
+			_queueMeshState(session);
+		}
+		_pumpSetup(session, nowMs);
+		if (session->setup[SLOT_MESH_STATE].used && session->setup[SLOT_MESH_STATE].acked) {
+			_joined(session, nowMs);
+		}
+		return;
 	}
 	// What the host has said so far decides what we say next.
 	if (session->state == UDS_STATE_SETUP) {
@@ -528,6 +662,15 @@ void udsSessionPoll(struct UDSSession* session, uint32_t nowMs) {
 		session->state = UDS_STATE_CLOSED;
 		return;
 	}
+	if (session->config.host && !session->helloAnswered && _due(nowMs, session->lastHelloMs, HELLO_MS)) { // GB-Link merge
+		session->lastHelloMs = nowMs;
+		uint8_t hello[UDS_HELLO_SIZE];
+		_sendFrame(session, nowMs, hello, udsBuildHello(hello, session->config.unitValue ^ (uint32_t) session->config.tickBase));
+	}
+	if (session->config.host && session->state == UDS_STATE_SETUP) { // GB-Link merge
+		_pumpSetup(session, nowMs);
+		return;
+	}
 	if (session->state == UDS_STATE_SETUP) {
 		// If the host is slow to answer, send the rest anyway; it re-sends until acknowledged.
 		if (_due(nowMs, session->setupStartMs, SETUP_FALLBACK_MS)) {
@@ -547,9 +690,18 @@ void udsSessionPoll(struct UDSSession* session, uint32_t nowMs) {
 		session->lastPingMs = nowMs;
 		_sendPing(session, nowMs);
 	}
-	if (_due(nowMs, session->lastClockSyncMs, CLOCK_SYNC_MS)) {
+	if (!session->config.host && _due(nowMs, session->lastClockSyncMs, CLOCK_SYNC_MS)) { // GB-Link merge: a joiner's request
 		session->lastClockSyncMs = nowMs;
 		_sendClockSync(session, nowMs);
+	}
+	if (session->config.host) { // GB-Link merge: the host's system data, re-sent until acked, then every SYSTEM_DATA_MS
+		bool unacked = session->systemSentValid && (int32_t) (session->systemAcked - session->systemSent) <= 0;
+		if (unacked && _due(nowMs, session->lastSystemSendMs, SYSTEM_RESEND_MS)) {
+			_sendSystemData(session, nowMs, true);
+		} else if (!unacked && _due(nowMs, session->lastSystemMs, SYSTEM_DATA_MS)) {
+			session->lastSystemMs = nowMs;
+			_sendSystemData(session, nowMs, false);
+		}
 	}
 	if ((int32_t) (session->sendFlushed - session->sendAcked) > 0 && _due(nowMs, session->lastResendMs, UNIT_RESEND_MS)) {
 		unsigned slot = (unsigned) session->sendAcked % UDS_SEND_RING;
@@ -562,8 +714,8 @@ void udsSessionPoll(struct UDSSession* session, uint32_t nowMs) {
 			_sendUnits(session, nowMs, session->sendAcked, end);
 		}
 	}
-	if (_due(nowMs, session->lastTxMs, KEEPALIVE_MS)) {
-		_sendMessage(session, nowMs, UDS_PROTOCOL_KEEPALIVE, UDS_SUBTYPE_KEEPALIVE, 0, UDS_ID_HOST, NULL, 0);
+	if (_due(nowMs, session->lastTxMs, session->config.host ? HOST_KEEPALIVE_MS : KEEPALIVE_MS)) { // GB-Link merge: the host's 4 s
+		_sendMessage(session, nowMs, UDS_PROTOCOL_KEEPALIVE, UDS_SUBTYPE_KEEPALIVE, 0, _peerId(session), NULL, 0);
 	}
 }
 

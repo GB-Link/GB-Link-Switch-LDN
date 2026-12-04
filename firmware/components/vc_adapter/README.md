@@ -15,12 +15,17 @@ to get a real cartridge trading with a 3DS: `firmware/esp32-uds-bridge/main/` at
 | `radio.c`, `radio.h` | The 802.11 side: capture and raw frames |
 | `keys.c`, `keys.h` | The 3DS key, stored on the board and never read back |
 | `diag.c`, `diag.h`, `uds_wire.h` | Memory reports, and the message types the files above share |
+| `uds_host.c`, `uds_host.h` | GB-Link's own: the board hosts a room for a 3DS to join |
 
 The board's own start-up, console and mode choice are `common/vc_mode.c`, in place of
 VC-Adapter's `main.c`.
 
 Licence: GPL-3.0-or-later (`LICENSE`); the files in `gbwrap/` keep the MPL-2.0 their headers
 give. The firmware that includes them is distributed under the AGPL-3.0.
+
+Hosting (`uds_host.c` and the host's side of `gbwrap/uds-session.c`) is ported from PokeUDS by
+Gr3nSkyDragon (AGPL-3.0), https://github.com/Gr3nSkyDragon/PokeUDS: its network, join and Virtual
+Console session code, and the host's messages it replays from a retail 3DS.
 
 ## Changes for the merge
 
@@ -38,11 +43,20 @@ copied over again with the changes carried across:
   wait" until the 3DS has joined. A Gen 2 game is answered as the generation of the room
   it joins, which decides between the Time Capsule and the other two rooms; with no room
   after about ten seconds it is answered as Gen 2. Once the cartridge leaves the Cable Club
-  the board waits for it again with the radio off. Two stages are added for this, and the
-  name the 3DS shows is `GBLink`.
+  the board waits for it again with the radio off. When no room has turned up after about ten
+  seconds, the board hosts one itself, a Gen 1 game's as Red and a Gen 2 game's as Gold, and
+  the 3DS joins it with Join in its link menu. Three stages are added for this, and the name
+  the 3DS shows is `GBLink`.
 - `linkport.c`, `linkport.h`: the board can also answer a byte the cartridge clocks itself.
   A cartridge at a Cable Club receptionist offers itself as the first player once a frame, and
   answering that offer makes it the second player, which the board's own clock alone could
   not always do.
 - `gbwrap/uds-room.c` and its header: a room can be given a function that decides which
   beacons it joins.
+- `gbwrap/uds-session.c` and its header: the session can also be the host's side.
+- `gbwrap/uds-cable.c` and its header: the first unit can be the host's `EF` instead of `00`.
+- `gbwrap/uds-wire.c` and its header: when the 3DS chose first in the link menu and its game
+  left the menu before the cartridge's did, its next units are no longer answered with the menu
+  choice. Before, the table's "Please wait" could hang when the 3DS pressed A first.
+  The cartridge's party block and patch lists also open when the 3DS's last three units have not come yet; they are
+  filled in. A 3DS that joins the board's room (its game is player 1) sends those units only after it has the board's block.

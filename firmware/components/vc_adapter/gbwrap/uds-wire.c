@@ -8,6 +8,13 @@
 #include <string.h>
 
 static const unsigned kBlockSize[UDS_WIRE_BLOCKS] = {17, 424, 200};
+// GB-Link merge: how many of a player block's or patch lists' last units may be missing when the cartridge's block is let open. A 3DS
+// whose game is player 1 (it joined the room) sends its random-number list without the extra fd a hosting 3DS's has, so the
+// cartridge's list window ends on the first fd of the 3DS's player block, and the rest of that block is one unit short of a whole one
+// [measured: 423 buffered, and the 3DS waited for our block]. Every window then reaches that much further past the 3DS's block. The
+// units past it come only after the 3DS has our block; the last three of every block are its padding or the next block's preamble,
+// so they are filled in.
+#define UDS_WIRE_BURST_SLACK 3
 
 static void _trace(struct UDSWire* wire, const char* format, ...) {
 	if (!wire->cable.port.trace) {
@@ -180,13 +187,14 @@ void udsWireSetCartEcho(struct UDSWire* wire, bool enabled) {
 	wire->cartEcho = enabled;
 }
 
-static void _menuEnd(struct UDSWire* wire) {
+static void _menuEnd(struct UDSWire* wire, uint32_t nowMs) { // GB-Link merge: nowMs
 	if (wire->pendingZero) {
 		// Not the next cycle's stale byte after all: the transfer the cartridge makes once the choice is settled.
 		_sendOwed(wire, 0x00);
 		wire->pendingZero = false;
 	}
 	wire->echoWanted = true; // decided when the debt is paid: only then is it known what the 3DS pressed
+	wire->menuEndMs = nowMs; // GB-Link merge
 	wire->phase = UDS_WIRE_IDLE;
 	wire->strandedPending = false;
 	wire->idleZeroSent = true;
@@ -247,6 +255,13 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 	_payDebt(wire);
 	if (wire->echoWanted && wire->readDebt == 0) {
 		_armEcho(wire, nowMs);
+	} else if (wire->echoWanted && nowMs - wire->menuEndMs > UDS_CABLE_ECHO_QUIET_MS) {
+		// GB-Link merge: the 3DS's units that pair with the cartridge's last menu units have not come: its game left the menu
+		// before ours did, and the next units it sends are a new phase's (at the table, a sync and the blocks), which an echo
+		// would answer with the menu choice. Those units still pay the debt, so both streams stay paired.
+		wire->echoWanted = false;
+		wire->menuEra = false;
+		_trace(wire, "menu: the 3DS left its menu %u units behind; no echo", wire->readDebt);
 	}
 	if (wire->phase == UDS_WIRE_PASS) {
 		_drain(wire);
@@ -269,7 +284,7 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 			wire->outstanding = false;
 		}
 	} else if (wire->phase == UDS_WIRE_MENU && nowMs - wire->lastExchangeMs > UDS_WIRE_GAP_MS) {
-		_menuEnd(wire);
+		_menuEnd(wire, nowMs); // GB-Link merge: nowMs
 	} else if (wire->phase == UDS_WIRE_PASS && nowMs - wire->lastExchangeMs > UDS_WIRE_GAP_MS) {
 		wire->phase = UDS_WIRE_IDLE;
 		wire->mailMode = false;
@@ -341,7 +356,8 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 				wire->preloadFill = true;
 				return wire->mailData ? 0x00 : UDS_WIRE_MAIL_PREAMBLE_BYTE;
 			}
-			if (wire->blockStoring && wire->blockRemaining == 1) {
+			if (wire->blockStoring && (wire->blockRemaining == 1 ||
+			    (wire->blockIndex % UDS_WIRE_BLOCKS != 0 && wire->blockRemaining <= UDS_WIRE_BURST_SLACK))) { // GB-Link merge: the slack
 				// The last byte the cartridge stores is the first unit of the next block (the 3DS's player block is one unit short of what
 				// the cartridge stores), which the 3DS produces only after it has received our block. Stand in for it with what it will be;
 				// the real unit is dropped when it arrives.
@@ -355,7 +371,11 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 			// The cartridge is ignoring replies until an fd; once it has one it stores what follows, and a reply that is not there
 			// is stored as FE. Hold the fd (the cartridge ignores FE and goes on sending fd) until the whole block is in the buffer,
 			// so that every byte after it can be served.
-			if (wire->rxCount < kBlockSize[wire->blockIndex % UDS_WIRE_BLOCKS]) {
+			unsigned need = kBlockSize[wire->blockIndex % UDS_WIRE_BLOCKS];
+			if (wire->blockIndex % UDS_WIRE_BLOCKS != 0) {
+				need -= UDS_WIRE_BURST_SLACK; // GB-Link merge
+			}
+			if (wire->rxCount < need) {
 				return UDS_WIRE_NO_DATA;
 			}
 		}
@@ -725,7 +745,7 @@ void udsWireExchanged(struct UDSWire* wire, uint32_t nowMs, uint8_t masterByte) 
 		} else if (masterByte == 0x00) {
 			wire->pendingZero = true;
 		} else {
-			_menuEnd(wire);
+			_menuEnd(wire, nowMs); // GB-Link merge: nowMs
 			_idle(wire, nowMs, masterByte);
 		}
 		break;

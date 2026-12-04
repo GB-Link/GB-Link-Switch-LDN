@@ -45,6 +45,12 @@ struct UDSSessionConfig {
 	uint16_t name[UDS_NAME_CHARS]; // player name, UTF-16, zero padded
 	uint8_t profileRole; // the profile's role byte: 06 for a joiner
 	uint8_t gameRoleFlags[3]; // game unit offset 25..27: 01 01 00 for a joiner
+	// GB-Link merge: the host's side of the session (ported from PokeUDS pokeuds/vc/session.py, AGPL-3.0, which has traded with a
+	// retail 3DS joiner). The host says hello, answers each of the joiner's setup messages in turn (its station info after the
+	// joiner's, its profile after the joiner's, the mesh state after the join request), re-sends its system data until the joiner
+	// acks it, and only then may its first game unit go out: EF, its Start, flagged FE 00 00. profileRole is 01 for a host.
+	bool host;
+	uint32_t unitValue; // the host's per-session value on every game unit (odd); 0 from a joiner
 };
 
 enum UDSSessionState {
@@ -62,7 +68,7 @@ struct UDSSetupMessage {
 	uint32_t sequence;
 	uint32_t lastSent;
 	bool everSent;
-	uint8_t payload[96];
+	uint8_t payload[128]; // GB-Link merge: 96 held the joiner's messages; the host's mesh state is 128
 };
 
 struct UDSSession {
@@ -81,7 +87,7 @@ struct UDSSession {
 	bool sawHello;
 
 	uint32_t nextSequence;
-	struct UDSSetupMessage setup[4]; // station info, profile, join request, spare
+	struct UDSSetupMessage setup[4]; // station info, profile, join request, spare (GB-Link merge: the host's mesh state)
 	uint32_t hostSequences[8]; // setup sequence values already handled
 	int hostSequenceCount;
 	bool hostStationInfo;
@@ -100,6 +106,17 @@ struct UDSSession {
 
 	// reliable system stream (host to us only: system data in, system ack out)
 	int32_t systemNext;
+
+	// GB-Link merge: the host's side. hostStationInfo and hostProfile above then mean the joiner's.
+	bool helloAnswered; // the joiner answered our hello; its station info comes next
+	uint32_t lastHelloMs;
+	bool peerJoinRequest;
+	bool systemSentValid; // our system data has gone out (systemSent), and is re-sent until the joiner acks it
+	int32_t systemSent;
+	int32_t systemAcked; // the joiner's ack of our system stream
+	int32_t peerSystemNext; // the joiner's system stream (its end-of-session record): systemNext above is our own
+	uint32_t lastSystemMs; // the last new system data
+	uint32_t lastSystemSendMs; // the last send, re-sends included
 
 	// reliable game stream
 	struct {
@@ -142,6 +159,8 @@ void udsSessionReceive(struct UDSSession* session, uint32_t nowMs, const uint8_t
 void udsSessionPoll(struct UDSSession* session, uint32_t nowMs);
 // Our own end-of-session record on the system stream, the answer to the host's (Gen 2: the host's VC waits about five seconds for it).
 void udsSessionSendLeave(struct UDSSession* session, uint32_t nowMs);
+// GB-Link merge: a host's session is joined and the joiner has acked its first system data: its first game unit (EF) may go.
+bool udsSessionReadyToStart(const struct UDSSession* session);
 
 // Queues one Game Boy serial byte as the next unit. False when the unacknowledged window is full. Nothing is
 // transmitted until udsSessionFlush (or a poll re-send), so a block can be queued and sent in full frames.

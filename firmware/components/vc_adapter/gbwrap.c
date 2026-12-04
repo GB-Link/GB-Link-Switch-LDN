@@ -20,6 +20,7 @@
 #include "keys.h"
 #include "linkport.h"
 #include "radio.h"
+#include "uds_host.h" /* GB-Link merge */
 #include "uds_wire.h"
 
 #include <mgba/internal/gb/sio/uds-ccmp.h>
@@ -154,6 +155,13 @@ static uint32_t s_leave_start_ms;
 static bool s_leave_resent;
 static struct UDSWire s_wire;
 static unsigned s_exchanges;
+/* GB-Link merge: the board's own room (hosting_poll), with the leave handshake of a Gen 2 3DS that joined it. */
+static struct {
+    bool on;
+    uint32_t leave_ms;
+    bool leave_resent;
+} s_hosting;
+static void hosting_stop(void);
 
 /* Who is on the other end of the cartridge's cable (GB_START flag bit 1, see uds_wire.h). XFER: the cartridge is the master and the
  * host sends each transfer it clocked. PICO: the cartridge sits behind a GB-Link Pico in Game Boy mode, which only clocks, so this
@@ -338,6 +346,7 @@ static bool air_choose_host(const uint8_t *mac)
 {
     struct air_host *known = air_find_host(mac);
     if (!known) return false;
+    hosting_stop(); /* GB-Link merge: a room of the cartridge's generation turned up before any 3DS joined the board's own */
     s_air.host = *known;
     s_air.have_host = true;
     s_air.assoc_sent = false;
@@ -378,6 +387,7 @@ static void air_rx(const uint8_t *event, size_t event_length)
     const uint8_t *a1 = &m[4], *a2 = &m[10];
 
     if (type == 0 && subtype == 8) { /* beacon */
+        if (!memcmp(a2, s_mac, 6) || (s_hosting.on && s_session_active)) return; /* GB-Link merge: hosting, with a 3DS joined */
         struct UDSRoomHost info;
         memset(&info, 0, sizeof(info));
         if (length >= UDS_80211_HEADER + 12 && udsRoomParseBeacon(m + UDS_80211_HEADER, length - UDS_80211_HEADER, &info)) {
@@ -386,6 +396,10 @@ static void air_rx(const uint8_t *event, size_t event_length)
             if (s_air.have_host && !memcmp(a2, s_air.host.mac, 6)) s_air.last_host_frame_ms = s_now;
             air_deliver(UDS_PACKET_BEACON, channel, a2, a1, m + UDS_80211_HEADER, length - UDS_80211_HEADER);
         }
+        return;
+    }
+    if (s_hosting.on) { /* GB-Link merge: the board's own room takes the rest */
+        uds_host_receive(m, length);
         return;
     }
     if (!s_air.have_host || memcmp(a2, s_air.host.mac, 6)) return; /* not from the host we are joining */
@@ -436,6 +450,7 @@ static void air_rx(const uint8_t *event, size_t event_length)
 
 static void air_poll(void)
 {
+    if (s_hosting.on) return; /* GB-Link merge: the board's own room stays on its channel */
     if (s_air.have_host) {
         if (s_now - s_air.last_host_frame_ms > HOST_SILENT_MS) {
             s_air.have_host = false; /* the host is gone: scan again */
@@ -497,6 +512,10 @@ static void room_send(void *context, const uint8_t *datagram, size_t size)
 static void session_send(void *context, const uint8_t *frame, size_t size)
 {
     (void)context;
+    if (s_hosting.on) { /* GB-Link merge: as host, to every node for a hello (Pia's prefix: 01, then the kind), else the joiner */
+        uds_host_send_pia(frame, size, size > 1 && frame[1] == UDS_FRAME_HELLO);
+        return;
+    }
     udsRoomSendPia(&s_room, frame, size);
 }
 
@@ -532,9 +551,12 @@ static void room_receive(const uint8_t *datagram, size_t size)
     udsRoomReceive(&s_room, s_now, datagram, size);
 }
 
+static bool hosting_poll(void);
+
 static void joiner_poll(void)
 {
     udsRoomPoll(&s_room, s_now);
+    if (hosting_poll()) return; /* GB-Link merge: the board's own room instead */
     if (udsWireGeneration(&s_wire) == 2 && s_session_active && s_session->hostLeaving) {
         /* The host's game is leaving the room. Its VC waits about five seconds for its partner's end-of-session record and then
          * closes the network: answer with ours (once more a moment later, in case the first is lost), then leave the network as a
@@ -567,7 +589,8 @@ static void joiner_poll(void)
 static bool port_ready(void *context)
 {
     (void)context;
-    return s_session_active && s_session->state == UDS_STATE_JOINED;
+    return s_session_active && s_session->state == UDS_STATE_JOINED &&
+           (!s_hosting.on || udsSessionReadyToStart(s_session)); /* GB-Link merge: a host's Start waits for the system ack */
 }
 
 static bool port_queue(void *context, uint8_t byte)
@@ -1007,6 +1030,138 @@ static void cart_first_menu(void)
     logf_host("cartridge: its choice %02X goes to the 3DS", s_cf.menu);
 }
 
+/* GB-Link merge: the board's own room. A cartridge that has waited CART_FIRST_ROOM_WAIT_MS at its receptionist with no room of its
+   generation gets one: the board hosts a Virtual Console room on channel 6 under its own name, as a retail 3DS hosts (uds_host.h),
+   and a 3DS joins it with Join in the Virtual Console's link menu. A Gen 1 cartridge's room is Red's, a Gen 2 cartridge's Gold's
+   (English; Blue and Silver share their comm ids). Until a 3DS joins, a room of the cartridge's generation on channel 6 is still
+   joined instead. The Pia session is the joiner's turned around (uds-session.h, host), and the cartridge's side is the same but for
+   the first unit: a host's is EF, its Start, and it goes once the 3DS has acked the host's system data (port_ready). */
+#define HOST_CHANNEL 6
+#define HOST_COMM_GEN1 0x00171010u /* Red, English */
+#define HOST_COMM_GEN2 0x00172610u /* Gold, English */
+#define HOST_FIRST_UNIT 0xEF
+
+static void hosting_transmit(const uint8_t *frame, size_t size, uint8_t rate)
+{
+    air_transmit(frame, size, rate);
+}
+
+static void hosting_beacon(const uint8_t *frame, size_t size)
+{
+    radio_set_beacon(frame, size);
+}
+
+static void hosting_note(const char *text)
+{
+    logf_host("%s", text);
+}
+
+/* A 3DS has its node id: the host's side of the Pia session starts, with a hello. */
+static void hosting_joined(void)
+{
+    struct UDSSessionConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = true;
+    config.connectionId = 2 + rand() % 254;
+    config.tickBase = 0x25C3B5D2F0ULL + ((uint64_t)(rand() & 0xFFFF) << 16);
+    config.sequenceBase = (uint32_t)config.tickBase;
+    memcpy(config.appData, uds_host_app_data(), sizeof(config.appData));
+    memcpy(config.name, s_name, sizeof(config.name));
+    config.profileRole = 0x01;
+    config.unitValue = esp_random() | 1;
+    udsSessionInit(s_session, &config, session_send, NULL);
+    udsSessionStart(s_session, s_now);
+    s_session_active = true;
+    s_hosting.leave_ms = 0;
+    s_hosting.leave_resent = false;
+}
+
+static void hosting_left(void)
+{
+    s_session_active = false;
+}
+
+static void hosting_pia(const uint8_t *payload, size_t size)
+{
+    ++s_air.frames_received;
+    if (s_session_active) udsSessionReceive(s_session, s_now, payload, size);
+}
+
+static void hosting_start(void)
+{
+    static const struct uds_host_hooks hooks = {
+        .transmit = hosting_transmit,
+        .set_beacon = hosting_beacon,
+        .joined = hosting_joined,
+        .left = hosting_left,
+        .pia = hosting_pia,
+        .note = hosting_note,
+    };
+    const uint8_t gen = cart_first_gen_of(s_cf.answer);
+    if (radio_set_channel(HOST_CHANNEL) != ESP_OK) return;
+    s_air.channel = HOST_CHANNEL;
+    s_air.have_host = false;
+    radio_set_watch((const uint8_t[6]){0, 0, 0, 0, 0, 0});
+    struct uds_host_network network = {
+        .channel = HOST_CHANNEL,
+        .comm_id = gen == 1 ? HOST_COMM_GEN1 : HOST_COMM_GEN2,
+        .passphrase = kPassphrase,
+        .passphrase_length = sizeof(kPassphrase),
+        .slot_key = s_air.slot_key,
+    };
+    memcpy(network.mac, s_mac, sizeof(network.mac));
+    memcpy(network.name, s_name, sizeof(network.name));
+    uds_host_start(&network, &hooks);
+    if (!uds_host_running()) return;
+    s_hosting.on = true;
+    udsCableSetFirstUnit(&s_wire.cable, HOST_FIRST_UNIT);
+    logf_host("cartridge: no room found; the board hosts a Gen %u room", gen);
+}
+
+static void hosting_stop(void)
+{
+    if (!s_hosting.on) return;
+    uds_host_stop();
+    memset(&s_hosting, 0, sizeof(s_hosting));
+    s_session_active = false;
+    udsCableSetFirstUnit(&s_wire.cable, UDS_CABLE_FIRST_UNIT);
+    s_air.last_hop_ms = s_now;
+}
+
+/* Starts the board's own room when the cartridge has waited long enough, then runs its session. True while the board hosts. */
+static bool hosting_poll(void)
+{
+    if (!s_hosting.on) {
+        if (!s_cf.on || !s_cf.radio || s_cf.linked || !s_cf.gen || !s_cf.answer || (s_cf.gen == 2 && !s_cf.menu)) return false;
+        if (s_room.state != UDS_ROOM_SCAN || s_session_active || s_now - s_cf.gen_ms < CART_FIRST_ROOM_WAIT_MS) return false;
+        hosting_start();
+        return s_hosting.on;
+    }
+    if (!s_session_active) {
+        if (s_cf.gen) return true;
+        hosting_stop(); /* the cartridge is at a receptionist again, and tells its generation anew */
+        logf_host("cartridge: the board's room is closed");
+        return false;
+    }
+    if (udsWireGeneration(&s_wire) == 2 && s_session->hostLeaving) {
+        /* The 3DS's game leaves the room: the board answers with its own end-of-session record, as the joiner's side does. */
+        if (!s_hosting.leave_ms) {
+            s_hosting.leave_ms = s_now ? s_now : 1;
+            udsSessionSendLeave(s_session, s_now);
+        } else if (!s_hosting.leave_resent && s_now - s_hosting.leave_ms >= LEAVE_RESEND_MS) {
+            s_hosting.leave_resent = true;
+            udsSessionSendLeave(s_session, s_now);
+        }
+    }
+    udsSessionPoll(s_session, s_now);
+    if (s_session->state == UDS_STATE_CLOSED) {
+        s_session_active = false;
+        uds_host_drop();
+        logf_host("the session closed; the board's room waits for a 3DS again");
+    }
+    return true;
+}
+
 static void port_poll(void)
 {
     const int64_t now_us = esp_timer_get_time();
@@ -1051,7 +1206,8 @@ static uint8_t stage(void)
 {
     if (s_cf.on && !s_cf.radio) return GBWRAP_WAITING; /* GB-Link merge */
     if (s_cf.on && !s_cf.gen) return GBWRAP_ANSWERED;
-    switch (s_room.state) {
+    if (s_hosting.on && !s_session_active) return GBWRAP_HOSTING; /* GB-Link merge */
+    if (!s_hosting.on) switch (s_room.state) { /* GB-Link merge: !s_hosting.on */
     case UDS_ROOM_SCAN: return GBWRAP_SCANNING;
     case UDS_ROOM_AUTH:
     case UDS_ROOM_EAPOL: return GBWRAP_JOINING;
@@ -1176,6 +1332,21 @@ static bool service(void)
                   (unsigned long)s_timing.max_pass_us, (unsigned long)s_timing.max_frame_us, (unsigned long)s_timing.frames,
                   (unsigned long)s_rx_dropped, (unsigned)uxTaskGetStackHighWaterMark(NULL));
         s_timing.max_pass_us = s_timing.max_frame_us = 0;
+        if (!s_host && s_session_active) { /* GB-Link merge (diagnosis, to be removed): where the session and the wire are */
+            const struct UDSSession *x = s_session;
+            unsigned ahead = 0;
+            for (unsigned i = 0; i < UDS_OUT_OF_ORDER; ++i) ahead += x->recvPending[i];
+            logf_host("session: state %d; units sent to %ld, flushed to %ld, acked to %ld; received to %ld (%u waiting, %u past a gap, "
+                      "%u in, %u repeats); frames %u in (%u rejected), %u out",
+                      (int)x->state, (long)x->sendNext, (long)x->sendFlushed, (long)x->sendAcked, (long)x->recvNext, x->recvCount, ahead,
+                      x->unitsReceived, x->duplicateUnits, x->framesReceived, x->framesRejected, x->framesSent);
+            logf_host("wire: phase %d, units %u out %u in, debt %u, pending %d, rx %u; block %u storing %d (%u left, %u FE); "
+                      "clock: %u exchanges, %u kept; air: %u sent, %u failed",
+                      (int)s_wire.phase, s_wire.sentUnits, s_wire.recvUnits, s_wire.readDebt, s_wire.pending, s_wire.rxCount,
+                      s_wire.blockIndex, (int)s_wire.blockStoring, s_wire.blockRemaining, s_wire.blockUnderruns, s_clock.exchanges,
+                      s_clock.quiet, s_air.frames_sent, s_air.tx_failed);
+            if (s_hosting.on) uds_host_note_counts();
+        }
     }
     return more;
 }
@@ -1191,6 +1362,7 @@ static void stop_wrapper(void)
     }
     s_active = false;
     publish_status(false);
+    hosting_stop(); /* GB-Link merge */
     radio_stop();
     s_cf.radio = false; /* GB-Link merge */
     memset(s_air.slot_key, 0, sizeof(s_air.slot_key));
