@@ -166,8 +166,17 @@ static void _ccmCtr(const struct UDSAes* aes, const uint8_t nonce[UDS_CCM_NONCE]
 	}
 }
 
+static const struct UDSCcmBackend* sBackend; // GB-Link merge
+
+void udsCcmSetBackend(const struct UDSCcmBackend* backend) { // GB-Link merge
+	sBackend = backend;
+}
+
 void udsCcmEncrypt(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], const uint8_t* aad, size_t aadLength,
                    const uint8_t* plain, size_t length, uint8_t* out) {
+	if (sBackend && sBackend->encrypt(key, nonce, aad, aadLength, plain, length, out)) { // GB-Link merge
+		return;
+	}
 	struct UDSAes aes;
 	udsAesInit(&aes, key);
 	uint8_t tag[UDS_CCM_TAG], s0[16];
@@ -181,6 +190,10 @@ void udsCcmEncrypt(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], co
 
 bool udsCcmDecrypt(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], const uint8_t* aad, size_t aadLength,
                    const uint8_t* in, size_t length, uint8_t* out) {
+	bool match; // GB-Link merge
+	if (sBackend && sBackend->decrypt(key, nonce, aad, aadLength, in, length, out, &match)) {
+		return match;
+	}
 	struct UDSAes aes;
 	udsAesInit(&aes, key);
 	uint8_t tag[UDS_CCM_TAG], s0[16];

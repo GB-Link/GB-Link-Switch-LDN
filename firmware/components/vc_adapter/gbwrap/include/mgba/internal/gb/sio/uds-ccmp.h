@@ -40,6 +40,17 @@ void udsCcmEncrypt(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], co
 bool udsCcmDecrypt(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], const uint8_t* aad, size_t aadLength,
                    const uint8_t* in, size_t length, uint8_t* out);
 
+// GB-Link merge: a platform's own AES-CCM, which udsCcmEncrypt and udsCcmDecrypt hand each call to once it is set (NULL: the code
+// here again). Each returns false when it could not do the call, which the code here then does; `decrypt` gives the tag's verdict
+// in *match.
+struct UDSCcmBackend {
+	bool (*encrypt)(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], const uint8_t* aad, size_t aadLength,
+	                const uint8_t* plain, size_t length, uint8_t* out);
+	bool (*decrypt)(const uint8_t key[16], const uint8_t nonce[UDS_CCM_NONCE], const uint8_t* aad, size_t aadLength,
+	                const uint8_t* in, size_t length, uint8_t* out, bool* match);
+};
+void udsCcmSetBackend(const struct UDSCcmBackend* backend);
+
 // The data key of one network. `slotKey` is the finished slot 0x2D key.
 void udsCcmpDeriveKey(const uint8_t slotKey[16], const uint8_t* passphrase, size_t passphraseLength, uint32_t commId,
                       uint32_t networkId, const uint8_t hostMac[6], uint8_t id, uint8_t out[16]);

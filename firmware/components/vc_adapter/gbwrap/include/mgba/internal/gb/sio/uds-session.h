@@ -51,6 +51,7 @@ struct UDSSessionConfig {
 	// acks it, and only then may its first game unit go out: EF, its Start, flagged FE 00 00. profileRole is 01 for a host.
 	bool host;
 	uint32_t unitValue; // the host's per-session value on every game unit (odd); 0 from a joiner
+	uint32_t unitResendMs; // GB-Link merge: how long a unit waits for its ack before it goes again; 0 for the 3DS's (500 ms)
 };
 
 enum UDSSessionState {
@@ -166,6 +167,9 @@ bool udsSessionReadyToStart(const struct UDSSession* session);
 // transmitted until udsSessionFlush (or a poll re-send), so a block can be queued and sent in full frames.
 bool udsSessionQueueUnit(struct UDSSession* session, uint8_t byte);
 void udsSessionFlush(struct UDSSession* session, uint32_t nowMs);
+// GB-Link merge: diagnostic (to be removed): prints the game stream through the first blocks, timed (uds-session.c), a few lines a
+// call once the link has been quiet a while or the session is over.
+void udsSessionDiagPoll(const struct UDSSession* session, uint32_t nowMs, void (*line)(const char* text));
 
 // Units received from the host, in order. False when none is waiting.
 bool udsSessionPopUnit(struct UDSSession* session, uint8_t* byte);

@@ -151,8 +151,10 @@ enum UDSCableStatus udsCableSync(struct UDSCable* cable, uint8_t nybble, uint32_
 	if (cable->syncPhase == UDS_SYNC_IDLE) {
 		cable->busy = true;
 		cable->syncStartMs = nowMs;
+		cable->syncHeardMs = nowMs; // GB-Link merge
 		cable->syncSentN = cable->syncRecvN = 0;
 		cable->syncTail = 0;
+		cable->syncTailStrict = false; // GB-Link merge
 		cable->syncNybble = -1;
 		cable->syncPhase = UDS_SYNC_WAIT;
 		_trace(cable, "hook: nybble sync, link %s", _ready(cable) ? "up" : "not up yet");
@@ -169,6 +171,7 @@ enum UDSCableStatus udsCableSync(struct UDSCable* cable, uint8_t nybble, uint32_
 				if (!_syncPop(cable, &byte)) {
 					break;
 				}
+				cable->syncHeardMs = nowMs; // GB-Link merge
 				if ((byte & 0xF0) == cable->syncHigh) {
 					cable->syncNybble = byte & 0x0F;
 					break;
@@ -181,7 +184,7 @@ enum UDSCableStatus udsCableSync(struct UDSCable* cable, uint8_t nybble, uint32_
 					_syncSend(cable, cable->syncHigh | nybble);
 				}
 				for (i = 0; i < UDS_CABLE_SYNC_ZEROS; ++i) {
-					_syncSend(cable, 0x00);
+					_syncSend(cable, cable->syncZero); // GB-Link merge
 				}
 				_flush(cable);
 				cable->syncPhase = UDS_SYNC_AFTER;
@@ -199,8 +202,12 @@ enum UDSCableStatus udsCableSync(struct UDSCable* cable, uint8_t nybble, uint32_
 		}
 		if (cable->syncPhase == UDS_SYNC_TAIL) {
 			// A unit that is not 00 or 6x belongs to what the host does next: leave it.
-			while (cable->syncTail < UDS_CABLE_SYNC_TAIL_MAX && _peek(cable, &byte) && (byte == 0x00 || (byte & 0xF0) == cable->syncHigh)) {
-				_syncSend(cable, 0x00);
+			// GB-Link merge: once the game has gone on to a sync of another value, so has the host (Gen 2's table syncs 75 and 76
+			// come back to back): only its own value is this sync's, and the next sync's units are left for that sync.
+			const uint8_t own = (uint8_t) (cable->syncHigh | cable->syncNybble);
+			while (cable->syncTail < UDS_CABLE_SYNC_TAIL_MAX && _peek(cable, &byte) &&
+			       (byte == 0x00 || (cable->syncTailStrict ? byte == own : (byte & 0xF0) == cable->syncHigh))) {
+				_syncSend(cable, cable->syncZero); // GB-Link merge
 				_syncPop(cable, &byte);
 				++cable->syncTail;
 				cable->syncTailMs = nowMs;
@@ -208,14 +215,19 @@ enum UDSCableStatus udsCableSync(struct UDSCable* cable, uint8_t nybble, uint32_
 			_flush(cable);
 			bool another = _peek(cable, &byte);
 			// Done when the host has moved on (a different unit is waiting), or has been quiet for a moment.
-			if ((another && byte != 0x00 && (byte & 0xF0) != cable->syncHigh) || cable->syncTail >= UDS_CABLE_SYNC_TAIL_MAX ||
+			if ((another && byte != 0x00 && (cable->syncTailStrict ? byte != own : (byte & 0xF0) != cable->syncHigh)) || // GB-Link merge
+			    cable->syncTail >= UDS_CABLE_SYNC_TAIL_MAX ||
 			    nowMs - cable->syncTailMs > UDS_CABLE_SYNC_TAIL_QUIET_MS) {
 				return _syncFinish(cable, cable->syncNybble, result, UDS_CABLE_DONE);
 			}
 		}
 	}
 
-	if (nowMs - cable->syncStartMs > UDS_CABLE_SYNC_TIMEOUT_MS && cable->syncPhase == UDS_SYNC_WAIT) {
+	// GB-Link merge: from the host's last unit, not the sync's start. A host that goes on exchanging units is there, its player still
+	// choosing (a battle's move, or the Pokemon to send out after a faint, has no time limit), and the sync waits with it.
+	// GB-Link merge: nor in a battle's turn, where a host whose player is still choosing sends nothing at all (its game's link loop
+	// starts only once its player has chosen), for as long as its player takes.
+	if (!cable->syncPatient && nowMs - cable->syncHeardMs > UDS_CABLE_SYNC_TIMEOUT_MS && cable->syncPhase == UDS_SYNC_WAIT) {
 		// Nobody answered; the Game Boy's own way out is its inactivity counter.
 		_trace(cable, "sync timed out");
 		return _syncFinish(cable, 0xFF, result, UDS_CABLE_TIMED_OUT);

@@ -8,6 +8,8 @@
 #include <string.h>
 
 #include "esp_random.h"
+#include "esp_timer.h" /* diagnostic (to be removed) */
+#include "latency.h"   /* ... */
 #include "psa/crypto.h"
 
 #include <mgba-util/md5.h>
@@ -27,8 +29,6 @@
 #define NETWORK_ID_BYTE 1     /* a retail host's network: id 1, attributes 0x8000; with 0 and 0 no console joined */
 #define ATTRIBUTES 0x8000
 #define HOST_STATUS 0x06      /* in the Logoff, as every retail host sends it */
-#define HOST_DATA_RATE 48     /* 24 Mbit/s for the host's unicast frames, in 500 kbit/s units */
-#define GROUP_DATA_RATE 22    /* 11 Mbit/s for broadcasts */
 #define CONNECTION_CLIENT 1
 #define ETHERTYPE_SECURE 0x876D
 #define ETHERTYPE_EAPOL 0x888E
@@ -261,7 +261,7 @@ static void send_management(uint16_t frame_control, const uint8_t *destination, 
     const size_t size = udsBuildMgmtFrame(s_frame, sizeof(s_frame), frame_control, s_host.mac, destination, s_host.mac,
                                           s_host.sequence++, body, length);
     if (size && s_host.hooks.transmit) {
-        s_host.hooks.transmit(s_frame, size, 0);
+        s_host.hooks.transmit(s_frame, size);
         ++s_counts.sent;
     }
 }
@@ -270,10 +270,12 @@ static void send_management(uint16_t frame_control, const uint8_t *destination, 
 static void send_data(const uint8_t *destination, const uint8_t *plain, size_t length)
 {
     const bool group = destination[0] & 1;
+    const int64_t seal_us = esp_timer_get_time(); /* diagnostic (to be removed) */
     const size_t size = udsBuildDataFrame(s_frame, sizeof(s_frame), s_host.key, plain, length, s_host.mac, destination, s_host.mac,
                                           group ? UDS_DS_NONE : UDS_DS_FROM, s_host.packet_number++, s_host.sequence++);
+    lat_add(LAT_ENCRYPT, (uint32_t)(esp_timer_get_time() - seal_us));
     if (size && s_host.hooks.transmit) {
-        s_host.hooks.transmit(s_frame, size, group ? GROUP_DATA_RATE : HOST_DATA_RATE);
+        s_host.hooks.transmit(s_frame, size);
         ++s_counts.sent;
     }
 }
@@ -476,7 +478,10 @@ void uds_host_receive(const uint8_t *frame, size_t size)
     if (frame_control & 0x0800) ++s_counts.retries;
     size_t length = 0;
     struct UDSDataFrameInfo info;
-    if (!udsOpenDataFrame(s_host.key, frame, size, s_plain, &length, &info)) {
+    const int64_t open_us = esp_timer_get_time(); /* diagnostic (to be removed) */
+    const bool opened = udsOpenDataFrame(s_host.key, frame, size, s_plain, &length, &info);
+    lat_add(LAT_DECRYPT, (uint32_t)(esp_timer_get_time() - open_us));
+    if (!opened) {
         ++s_counts.undecrypted;
         return;
     }
@@ -518,6 +523,11 @@ void uds_host_note_counts(void)
 const uint8_t *uds_host_app_data(void)
 {
     return s_host.app_data;
+}
+
+const uint8_t *uds_host_joiner_mac(void)
+{
+    return s_host.peer_mac;
 }
 
 bool uds_host_running(void)

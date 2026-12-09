@@ -89,7 +89,8 @@ struct UDSRoom {
 	uint32_t wantCommId; // 0 accepts any network
 	uint32_t scanResumeMs; // after leaving a host, beacons are ignored until this time (the host is shutting its network down)
 	uint32_t wantCommMask; // the bits of the comm id that must match (the Virtual Console titles of one generation share the upper ones)
-	// GB-Link merge: when set, decides which hosts' beacons are joined, in place of wantCommId and wantCommMask (called with context).
+	// GB-Link merge: when set, decides which hosts' beacons are joined, in place of wantCommId and wantCommMask (called with context;
+	// the host's mac and channel are filled in).
 	bool (*accept)(void* context, const struct UDSRoomHost* host);
 
 	UDSRoomSend send;

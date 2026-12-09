@@ -2,6 +2,7 @@
 #include "radio.h"
 
 #include "diag.h"
+#include "latency.h" /* diagnostic (to be removed) */
 #include "esp_log.h"
 
 #include <stdlib.h>
@@ -9,7 +10,6 @@
 
 #include "esp_event.h"
 #include "esp_private/wifi.h"
-#include "esp_idf_version.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -53,36 +53,60 @@ static uint8_t *s_beacon; /* MAX_MPDU */
 static uint8_t *s_event;  /* RX_HEADER + MAX_MPDU: promiscuous_rx, on the Wi-Fi task only */
 static size_t s_beacon_length;
 static uint16_t s_beacon_sequence;
-static wifi_phy_rate_t s_current_rate = (wifi_phy_rate_t)-1;
+/* Frames go out at TX_RATE, beacons at BEACON_RATE, at TX_POWER at most. ESP-IDF 6.1's esp_wifi_80211_tx takes each frame's rate
+ * from esp_wifi_config_80211_tx's setting at the call (1 Mbit/s when that is unset; esp_wifi_config_80211_tx_rate's setting goes
+ * unused), and that call needs the interface esp_wifi_start makes. At the chip's full 20 dBm the ESP32-C6 garbles raw frames sent
+ * faster than 2 Mbit/s (802.11b) or 12 Mbit/s (802.11g): next to nothing at 5.5, 11 or 24 Mbit/s reached a listener next to it,
+ * while at 14 dBm and below every rate did. 12 Mbit/s puts a 151-byte frame on the air for some 0.13 ms (1.4 ms at 1 Mbit/s).
+ * A 3DS takes 12 Mbit/s frames, but lists no room whose beacons come at that rate: at 1 Mbit/s it joins. */
+#define TX_PHY_MODE WIFI_PHY_MODE_11G
+#define TX_RATE WIFI_PHY_RATE_12M
+#define BEACON_PHY_MODE WIFI_PHY_MODE_11B
+#define BEACON_RATE WIFI_PHY_RATE_1M_L
+#define TX_POWER 34 /* 0.25 dBm steps: 8.5 dBm, as the C3's Switch side (CONFIG_BRIDGE_WIFI_MAX_TX_POWER) */
+static wifi_phy_rate_t s_tx_rate;
+static bool s_tx_rate_set; /* esp_wifi_start forgets the setting */
 
-static wifi_phy_rate_t map_rate(uint8_t rate500k)
+/* Under s_tx_lock: the rate for the next esp_wifi_80211_tx. */
+static void use_rate(wifi_phy_mode_t mode, wifi_phy_rate_t rate)
 {
-    switch (rate500k) {
-    case 2: return WIFI_PHY_RATE_1M_L;
-    case 4: return WIFI_PHY_RATE_2M_L;
-    case 11: return WIFI_PHY_RATE_5M_L;
-    case 22: return WIFI_PHY_RATE_11M_L;
-    case 12: return WIFI_PHY_RATE_6M;
-    case 18: return WIFI_PHY_RATE_9M;
-    case 24: return WIFI_PHY_RATE_12M;
-    case 36: return WIFI_PHY_RATE_18M;
-    case 48: return WIFI_PHY_RATE_24M;
-    case 72: return WIFI_PHY_RATE_36M;
-    case 96: return WIFI_PHY_RATE_48M;
-    case 108: return WIFI_PHY_RATE_54M;
-    default: return WIFI_PHY_RATE_1M_L;
+    if (s_tx_rate_set && rate == s_tx_rate) return;
+    wifi_tx_rate_config_t config = {.phymode = mode, .rate = rate};
+    const esp_err_t result = esp_wifi_config_80211_tx(WIFI_IF_STA, &config);
+    if (result == ESP_OK) {
+        s_tx_rate = rate;
+        s_tx_rate_set = true;
+    } else {
+        static bool told;
+        if (!told) ESP_LOGW("radio", "the send rate could not be set (%s): frames go at 1 Mbit/s", esp_err_to_name(result));
+        told = true;
     }
 }
 
-static void set_tx_rate(wifi_phy_rate_t rate)
+/* Diagnostic (to be removed): each data frame's time from esp_wifi_80211_tx to its tx-done report, found by its sequence number;
+   and each received data frame's from the radio's receive time to the capture callback, over the least seen since radio_start
+   (the receive time is the radio's own clock: its distance from esp_timer's is all the two say). */
+#define TX_TIMES 64
+static struct {
+    uint16_t sequence;
+    bool pending;
+    int64_t queued_us;
+} s_tx_times[TX_TIMES];
+static radio_tx_timing_t s_tx_timing;
+static uint64_t s_tx_total_us;
+static uint32_t s_rx_rates[RADIO_RATE_CODES];
+static bool s_rx_base_set;
+static uint32_t s_rx_base;
+static int32_t s_rx_least;
+
+static bool data_frame(const uint8_t *frame, size_t length)
 {
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
-    if (rate != s_current_rate) {
-        if (esp_wifi_config_80211_tx_rate(WIFI_IF_STA, rate) == ESP_OK) s_current_rate = rate;
-    }
-#else
-    (void)rate;
-#endif
+    return length >= 24 && ((frame[0] >> 2) & 3) == 2;
+}
+
+static uint16_t sequence_of(const uint8_t *frame)
+{
+    return (uint16_t)((frame[22] | (frame[23] << 8)) >> 4);
 }
 
 static bool mac_equal(const uint8_t *a, const uint8_t *b) { return memcmp(a, b, 6) == 0; }
@@ -145,6 +169,19 @@ static void promiscuous_rx(void *buffer, wifi_promiscuous_pkt_type_t type)
     const int frame_type = (frame_control >> 2) & 3;
     const int subtype = (frame_control >> 4) & 0xF;
     if (!wanted(frame, length, frame_type, subtype)) return;
+    if (frame_type == 2 && (frame_control & 0x0800)) ++s_tx_timing.retries_heard; /* diagnostic (to be removed) */
+    if (frame_type == 2) { /* diagnostic (to be removed) */
+        const uint32_t apart = (uint32_t)esp_timer_get_time() - (uint32_t)packet->rx_ctrl.timestamp;
+        if (!s_rx_base_set) {
+            s_rx_base_set = true;
+            s_rx_base = apart;
+            s_rx_least = 0;
+        }
+        const int32_t later = (int32_t)(apart - s_rx_base);
+        if (later < s_rx_least) s_rx_least = later;
+        lat_add(LAT_RX_CALLBACK, (uint32_t)(later - s_rx_least));
+        ++s_rx_rates[packet->rx_ctrl.rate % RADIO_RATE_CODES];
+    }
 
     uint8_t *event = s_event;
     event[0] = (uint8_t)packet->rx_ctrl.channel;
@@ -160,8 +197,23 @@ static void promiscuous_rx(void *buffer, wifi_promiscuous_pkt_type_t type)
 
 static esp_err_t transmit_locked(const uint8_t *mpdu, size_t length)
 {
+    /* Diagnostic (to be removed): the frame is timed from here, before the driver can report it done. */
+    const bool timed = data_frame(mpdu, length);
+    const uint16_t sequence = timed ? sequence_of(mpdu) : 0;
+    const int64_t start_us = esp_timer_get_time();
+    if (timed) {
+        s_tx_times[sequence % TX_TIMES].sequence = sequence;
+        s_tx_times[sequence % TX_TIMES].queued_us = start_us;
+        s_tx_times[sequence % TX_TIMES].pending = true;
+    }
     /* en_sys_seq = false: the sequence control field is Azahar's (or the beacon's own). */
     esp_err_t result = esp_wifi_80211_tx(WIFI_IF_STA, mpdu, (int)length, false);
+    if (timed) {
+        const uint32_t call_us = (uint32_t)(esp_timer_get_time() - start_us);
+        if (call_us > s_tx_timing.call_max_us) s_tx_timing.call_max_us = call_us;
+        lat_add(LAT_TX_CALL, call_us);
+        if (result != ESP_OK) s_tx_times[sequence % TX_TIMES].pending = false;
+    }
     if (result == ESP_OK) ++s_stats.tx_ok; else ++s_stats.tx_failed;
     if (result == ESP_OK && length >= 10 && !(mpdu[4] & 1)) ++s_stats.tx_unicast;
     return result;
@@ -177,7 +229,7 @@ static void beacon_tick(void *unused)
         const uint16_t sequence_control = (uint16_t)((s_beacon_sequence++ & 0x0FFF) << 4);
         s_beacon[22] = (uint8_t)sequence_control;
         s_beacon[23] = (uint8_t)(sequence_control >> 8);
-        set_tx_rate(WIFI_PHY_RATE_1M_L);
+        use_rate(BEACON_PHY_MODE, BEACON_RATE);
         if (transmit_locked(s_beacon, s_beacon_length) == ESP_OK) ++s_stats.beacons_sent;
     }
     xSemaphoreGive(s_tx_lock);
@@ -189,6 +241,20 @@ static void beacon_tick(void *unused)
 #define TXDONE_BYTES 48
 static void tx_done(uint8_t ifidx, uint8_t *data, uint16_t *length, bool success)
 {
+    if (data && length && data_frame(data, *length)) { /* diagnostic (to be removed) */
+        const uint16_t sequence = sequence_of(data);
+        if (s_tx_times[sequence % TX_TIMES].pending && s_tx_times[sequence % TX_TIMES].sequence == sequence) {
+            s_tx_times[sequence % TX_TIMES].pending = false;
+            const uint32_t us = (uint32_t)(esp_timer_get_time() - s_tx_times[sequence % TX_TIMES].queued_us);
+            ++s_tx_timing.done;
+            if (success) ++s_tx_timing.acked;
+            s_tx_total_us += us;
+            if (us > s_tx_timing.max_us) s_tx_timing.max_us = us;
+            lat_add(LAT_TX_DONE, us);
+        } else {
+            ++s_tx_timing.unmatched;
+        }
+    }
     if (ifidx != WIFI_IF_STA || !s_sink || !data || !length || *length < 24) return;
     const uint8_t frame_type = (data[0] >> 2) & 3;
     if (data[4] & 1) return; /* group addressed: no ACK to report */
@@ -284,7 +350,8 @@ esp_err_t radio_start(uint8_t channel, const uint8_t mac[6], bool decoy_hw_mac)
     memcpy(s_own_mac, mac, 6);
     memset(&s_stats, 0, sizeof(s_stats));
     s_txdone_data_reports = 0;
-    s_current_rate = (wifi_phy_rate_t)-1;
+    s_rx_base_set = false; /* diagnostic (to be removed) */
+    s_tx_rate_set = false;
 
     /* The MAC can only change while the interface is stopped. This is what makes the hardware
      * acknowledge unicast frames sent to the emulated 3DS. */
@@ -293,11 +360,10 @@ esp_err_t radio_start(uint8_t channel, const uint8_t mac[6], bool decoy_hw_mac)
     if (decoy_hw_mac) hw_mac[0] ^= 0x02; /* locally administered twin: still an individual address */
     if ((result = esp_wifi_set_mac(WIFI_IF_STA, hw_mac)) == ESP_OK &&
         (result = esp_wifi_start()) == ESP_OK) {
-#if CONFIG_BRIDGE_WIFI_MAX_TX_POWER
-        /* The Switch side's cap (ldn/Kconfig.projbuild; set on the C3, whose boards can garble frames at full power), which the
-         * driver forgets on every esp_wifi_start. 0 elsewhere: the chip's own maximum, as before. */
-        esp_wifi_set_max_tx_power(CONFIG_BRIDGE_WIFI_MAX_TX_POWER);
-#endif
+        /* The driver forgets the cap on every esp_wifi_start. The Switch side's own (common/Kconfig.projbuild) wins where lower. */
+        int8_t power = TX_POWER;
+        if (CONFIG_BRIDGE_WIFI_MAX_TX_POWER && CONFIG_BRIDGE_WIFI_MAX_TX_POWER < power) power = CONFIG_BRIDGE_WIFI_MAX_TX_POWER;
+        esp_wifi_set_max_tx_power(power);
         esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_set_tx_done_cb(tx_done);
         const wifi_promiscuous_filter_t filter = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT |
@@ -311,7 +377,6 @@ esp_err_t radio_start(uint8_t channel, const uint8_t mac[6], bool decoy_hw_mac)
             (result = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE)) == ESP_OK) {
             s_channel = channel;
             s_running = true;
-            set_tx_rate(WIFI_PHY_RATE_1M_L);
             esp_timer_stop(s_beacon_timer);
             esp_timer_start_periodic(s_beacon_timer, BEACON_INTERVAL_US);
         }
@@ -349,12 +414,12 @@ esp_err_t radio_set_channel(uint8_t channel)
     return result;
 }
 
-esp_err_t radio_tx(const uint8_t *mpdu, size_t length, uint8_t rate500k)
+esp_err_t radio_tx(const uint8_t *mpdu, size_t length)
 {
     if (!s_running) return ESP_ERR_INVALID_STATE;
     if (length < 10 || length > MAX_MPDU) return ESP_ERR_INVALID_SIZE;
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
-    set_tx_rate(rate500k ? map_rate(rate500k) : WIFI_PHY_RATE_1M_L);
+    use_rate(TX_PHY_MODE, TX_RATE);
     esp_err_t result = transmit_locked(mpdu, length);
     xSemaphoreGive(s_tx_lock);
     return result;
@@ -378,6 +443,19 @@ void radio_set_watch(const uint8_t mac[6])
 }
 
 void radio_get_stats(uds_stats_t *stats) { *stats = s_stats; }
+
+void radio_take_tx_timing(radio_tx_timing_t *timing)
+{
+    *timing = s_tx_timing;
+    timing->average_us = s_tx_timing.done ? (uint32_t)(s_tx_total_us / s_tx_timing.done) : 0;
+    memset(&s_tx_timing, 0, sizeof(s_tx_timing));
+    s_tx_total_us = 0;
+}
+void radio_take_rates(uint32_t counts[RADIO_RATE_CODES])
+{
+    memcpy(counts, s_rx_rates, sizeof(s_rx_rates));
+    memset(s_rx_rates, 0, sizeof(s_rx_rates));
+}
 void radio_note_usb_dropped(void) { ++s_stats.usb_dropped; }
 bool radio_running(void) { return s_running; }
 uint8_t radio_channel(void) { return s_channel; }

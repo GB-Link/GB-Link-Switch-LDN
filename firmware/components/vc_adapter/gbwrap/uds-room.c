@@ -256,13 +256,13 @@ void udsRoomReceive(struct UDSRoom* room, uint32_t nowMs, const uint8_t* datagra
 		}
 		struct UDSRoomHost host;
 		memset(&host, 0, sizeof(host));
+		memcpy(host.mac, packet.transmitter, 6); // GB-Link merge: before accept, which looks at whose room it is
+		host.channel = packet.channel;
 		if (!udsRoomParseBeacon(packet.data, packet.size, &host) ||
 		    (room->accept ? !room->accept(room->context, &host) // GB-Link merge
 		                  : room->wantCommId && (host.commId & room->wantCommMask) != (room->wantCommId & room->wantCommMask))) {
 			return;
 		}
-		memcpy(host.mac, packet.transmitter, 6);
-		host.channel = packet.channel;
 		room->host = host;
 		room->state = UDS_ROOM_AUTH;
 		_sendAuth(room, nowMs);

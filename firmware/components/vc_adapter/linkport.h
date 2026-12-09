@@ -48,7 +48,7 @@ bool linkport_clock_busy(void);
  * periods (about 31 us at 262144 Hz) with interrupts held off on this core. Nobody on the other end reads as FF (the lines idle high). */
 uint8_t linkport_exchange(uint8_t out);
 
-/* Lets go of the clock and the data line (both idle high), and stops answering (linkport_answer). */
+/* Lets go of the clock and the data line (both idle high), and stops answering (linkport_answer, linkport_slave_start). */
 void linkport_release(void);
 
 /* GB-Link merge: this board as the slave. A Pokemon cartridge looking for a partner at a Cable Club receptionist is ready to be the slave
@@ -61,5 +61,31 @@ void linkport_answer(int byte);
 
 /* True once for each byte answered since the last call, with the byte the other side clocked. */
 bool linkport_answer_taken(uint8_t *in);
+
+/* GB-Link merge: this board as the slave for a whole session, the cartridge being player 1. The cartridge clocks every byte at its own
+ * pace (inside a block one after the other, about 1.3 ms apart), and each is answered with the reply set for it after the byte before
+ * (linkport_slave_reply), or with FE (no data) when none was set in time. The interrupt linkport_answer uses does it, one bit on each
+ * falling edge, in place of linkport_answer until linkport_slave_stop. `done` is called from the interrupt after each byte, at its last
+ * falling edge, to wake the task that sets the next reply. */
+void linkport_slave_start(void (*done)(void *context), void *context);
+void linkport_slave_stop(void);
+
+/* The reply for the exchange that comes once `after` exchanges are over (the number linkport_slave_take has given so far). A reply set
+ * too late, with another exchange already over, is not used: that exchange gets FE. */
+void linkport_slave_reply(uint8_t byte, uint32_t after);
+
+/* The next exchange, oldest first: the byte the other side clocked, the byte this board answered, and whether that was the reply set for
+ * it (false: FE, none was). False when there is none. */
+bool linkport_slave_take(uint8_t *in, uint8_t *sent, bool *set);
+
+/* Exchanges lost because nobody took them in time (the queue of them was full). */
+uint32_t linkport_slave_lost(void);
+
+/* Bytes that did not go bit for bit: an edge was missed, or a bit of ours went out after the other side read it. */
+uint32_t linkport_slave_broken(void);
+
+/* Since the last call: the shortest and longest time between two falling edges of a byte, and the shortest from one byte's last falling
+ * edge to the next byte's first, in microseconds as the interrupt saw them (0: none). */
+void linkport_slave_edges(uint32_t *bit_min_us, uint32_t *bit_max_us, uint32_t *gap_min_us);
 
 #endif

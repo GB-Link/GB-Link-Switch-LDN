@@ -23,7 +23,7 @@ CXX_GUARD_START
 #define UDS_CABLE_FIRST_UNIT 0x00 // the joiner's unit at index -2001; the host's is EF
 #define UDS_CABLE_SYNC_SIXTIES 5 // after the host's answer: this many more 60|nybble, then UDS_CABLE_SYNC_ZEROS of 00
 #define UDS_CABLE_SYNC_ZEROS 5
-#define UDS_CABLE_SYNC_TIMEOUT_MS 20000
+#define UDS_CABLE_SYNC_TIMEOUT_MS 20000 // GB-Link merge: counted from the host's last unit (see udsCableSync)
 #define UDS_CABLE_SYNC_TAIL_MAX 40 // most units followed after the first 12
 #define UDS_CABLE_SYNC_TAIL_QUIET_MS 250 // the host's burst is over when it has sent nothing for this long
 #define UDS_CABLE_ECHO_QUIET_MS 600 // the host has left the menu when it has sent nothing for this long
@@ -69,8 +69,12 @@ struct UDSCable {
 	unsigned syncSentN;
 	unsigned syncRecvN;
 	unsigned syncTail;
+	bool syncTailStrict; // GB-Link merge: only 00 and the host's own sync value are tail (the game has gone on to another sync, see uds-wire.c)
+	uint8_t syncZero; // GB-Link merge: what goes out for the zero bytes of a sync's last loop and its tail: 00, or fd (udsWireSetMaster)
 	uint32_t syncTailMs;
 	uint32_t syncStartMs;
+	uint32_t syncHeardMs; // GB-Link merge: when the host's last unit of this sync was read
+	bool syncPatient; // GB-Link merge: the sync never times out (a battle's turn waits for the host's player, see udsCableSync)
 	uint8_t syncHigh; // the high nybble of the syncs' bytes: 60 in Gen 1, 60/70/80 in Gen 2 by link mode (set per sync)
 	int syncNybble;
 

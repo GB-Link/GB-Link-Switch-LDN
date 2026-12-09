@@ -16,6 +16,8 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "driver/pulse_cnt.h"
+#include "hal/gpio_ll.h"
 
 /* SI and SO are named from this board's side, as on the GB-Link. */
 #define PIN_SC CONFIG_UDS_LINK_PORT_SC_GPIO
@@ -187,18 +189,34 @@ uint8_t linkport_exchange(uint8_t out)
 void linkport_release(void)
 {
     if (!s_enabled) return;
+    linkport_slave_stop(); /* GB-Link merge */
     linkport_answer(-1);
     gpio_set_level(PIN_SC, 1);
     gpio_set_level(PIN_SO, 1);
 }
 
 /* GB-Link merge: the slave's answer (linkport.h). The other side clocks at 8192 Hz (61 us a half period; 31 us in a GBC's double speed):
- * each edge is waited for, at most ANSWER_EDGE_US. */
+ * each edge is waited for, at most ANSWER_EDGE_US. The interrupt is at level 3, above the radio's, so that the falling edge that starts a
+ * byte is not left waiting behind one of them. */
 #define ANSWER_EDGE_US 500
+#define SLAVE_QUEUE 64 /* a power of two */
 
 static volatile int s_answer_byte = -1;
 static volatile bool s_answer_installed, s_answer_new;
 static volatile uint8_t s_answer_in;
+
+/* The slave for a whole session (linkport_slave_start). The interrupt writes the exchanges in, the task takes them out. */
+static volatile bool s_slave_on;
+static volatile uint8_t s_slave_reply;
+static volatile uint32_t s_slave_reply_after = UINT32_MAX;
+static volatile uint32_t s_slave_count; /* exchanges so far */
+static struct {
+    uint8_t in, sent;
+    bool set;
+} s_slave_queue[SLAVE_QUEUE];
+static volatile uint32_t s_slave_written, s_slave_read, s_slave_lost;
+static void (*volatile s_slave_done)(void *context);
+static void *volatile s_slave_context;
 
 static bool answer_wait_sc(int level, uint32_t start, uint32_t limit)
 {
@@ -208,13 +226,137 @@ static bool answer_wait_sc(int level, uint32_t start, uint32_t limit)
     return true;
 }
 
-static void answer_isr(void *arg)
+/* The slave for a whole session takes one bit per falling edge of the other side's clock, and leaves the CPU free between them. A byte
+ * waited out whole, as linkport_answer's is, held it for a millisecond, and inside a block a player 1 cartridge clocks one every 1.3 ms
+ * or so: the radio and the idle task starved and the task watchdog fired. On a falling edge both sides put a bit out. The other side's
+ * is on the line from that edge to the next, so it is read here too; ours has to be out before the rising edge half a period later.
+ *
+ * The pulse counter counts the falling edges as well, so the interrupt knows how many came since it last ran. An interrupt held off past
+ * the next edge (two edges, one interrupt) then spoils the byte it is in, and no more: the bytes after it still begin on their own first
+ * edge. Its time alone could not tell a missed edge from a late one. A byte never stops in its middle, so a quiet of SLAVE_QUIET_US
+ * there means the count began inside one: the next edge begins a byte. */
+#define SLAVE_COUNT_TOP 32000 /* the counter goes back to 0 there: a multiple of 8, under its 32767 */
+#define SLAVE_COUNT_GLITCH_NS 200
+#define SLAVE_QUIET_US 1000
+
+static struct {
+    uint8_t out, in;
+    uint8_t bits;  /* of the byte so far */
+    bool set;      /* `out` is the reply set for it */
+    bool spoilt;   /* a bit of it was missed, or one of ours went out after the rising edge that reads it */
+    uint32_t edge; /* the cycle count at the interrupt before */
+} s_bit;
+static pcnt_unit_handle_t s_count;
+static int s_count_last;
+static uint32_t s_quiet_cycles;
+static volatile uint32_t s_slave_broken;
+static volatile uint32_t s_edge_bit_min, s_edge_bit_max, s_edge_gap_min; /* cycles, since linkport_slave_edges */
+
+static void IRAM_ATTR slave_push(uint8_t in, uint8_t sent, bool set)
+{
+    s_slave_count = s_slave_count + 1;
+    const uint32_t written = s_slave_written;
+    if (written - s_slave_read < SLAVE_QUEUE) {
+        s_slave_queue[written % SLAVE_QUEUE].in = in;
+        s_slave_queue[written % SLAVE_QUEUE].sent = sent;
+        s_slave_queue[written % SLAVE_QUEUE].set = set;
+        __sync_synchronize();
+        s_slave_written = written + 1;
+    } else {
+        ++s_slave_lost;
+    }
+    void (*done)(void *context) = s_slave_done;
+    if (done) done(s_slave_context);
+}
+
+static void IRAM_ATTR slave_begin(void)
+{
+    s_bit.set = s_slave_reply_after == s_slave_count;
+    s_bit.out = s_bit.set ? s_slave_reply : 0xFE;
+    s_bit.in = 0;
+    s_bit.spoilt = false;
+}
+
+static void IRAM_ATTR slave_end(void)
+{
+    if (s_bit.bits < 8) {
+        s_bit.in = (uint8_t)(s_bit.in << (8 - s_bit.bits));
+        s_bit.spoilt = true;
+    }
+    s_bit.bits = 0;
+    if (s_bit.spoilt) ++s_slave_broken;
+    slave_push(s_bit.in, s_bit.out, s_bit.set);
+}
+
+static void IRAM_ATTR slave_edge(void)
+{
+    const uint32_t now = (uint32_t)esp_cpu_get_cycle_count();
+    uint32_t edges = 1;
+    if (s_count) {
+        int count = 0;
+        pcnt_unit_get_count(s_count, &count);
+        edges = (uint32_t)(count - s_count_last + SLAVE_COUNT_TOP) % SLAVE_COUNT_TOP;
+        s_count_last = count;
+        if (!edges) return; /* an edge the interrupt before took, having come after it */
+    }
+    const uint32_t since = now - s_bit.edge;
+    s_bit.edge = now;
+    if (edges == 1) {
+        if (s_bit.bits && since > s_quiet_cycles) {
+            slave_end();
+        } else if (s_bit.bits) {
+            if (since < s_edge_bit_min) s_edge_bit_min = since;
+            if (since > s_edge_bit_max) s_edge_bit_max = since;
+        } else if (s_slave_count && since < s_edge_gap_min) {
+            s_edge_gap_min = since;
+        }
+    }
+    /* The edges before this one came and went with the interrupt held off: their bits were neither put out nor read. */
+    for (; edges > 1; --edges) {
+        if (!s_bit.bits) slave_begin();
+        s_bit.spoilt = true;
+        s_bit.in = (uint8_t)(s_bit.in << 1);
+        if (++s_bit.bits == 8) slave_end();
+    }
+    if (!s_bit.bits) slave_begin();
+    gpio_ll_set_level(&GPIO, PIN_SO, (s_bit.out >> (7 - s_bit.bits)) & 1);
+    if (gpio_ll_get_level(&GPIO, PIN_SC)) s_bit.spoilt = true;
+    s_bit.in = (uint8_t)((s_bit.in << 1) | (gpio_ll_get_level(&GPIO, PIN_SI) & 1));
+    if (++s_bit.bits == 8) slave_end();
+}
+
+/* The pulse counter on the clock line, counting its falling edges. Without one the interrupt counts one edge each time it runs. */
+static void slave_count_init(void)
+{
+    if (s_count) return;
+    const pcnt_unit_config_t unit_config = {.low_limit = -1, .high_limit = SLAVE_COUNT_TOP};
+    const pcnt_glitch_filter_config_t filter = {.max_glitch_ns = SLAVE_COUNT_GLITCH_NS};
+    const pcnt_chan_config_t channel_config = {.edge_gpio_num = PIN_SC, .level_gpio_num = -1};
+    pcnt_unit_handle_t unit = NULL;
+    pcnt_channel_handle_t channel = NULL;
+    if (pcnt_new_unit(&unit_config, &unit) != ESP_OK) return;
+    if (pcnt_unit_set_glitch_filter(unit, &filter) == ESP_OK && pcnt_new_channel(unit, &channel_config, &channel) == ESP_OK &&
+        pcnt_channel_set_edge_action(channel, PCNT_CHANNEL_EDGE_ACTION_HOLD, PCNT_CHANNEL_EDGE_ACTION_INCREASE) == ESP_OK &&
+        pcnt_unit_add_watch_point(unit, SLAVE_COUNT_TOP) == ESP_OK && pcnt_unit_enable(unit) == ESP_OK && pcnt_unit_clear_count(unit) == ESP_OK && pcnt_unit_start(unit) == ESP_OK) {
+        s_count = unit;
+        return;
+    }
+    if (channel) pcnt_del_channel(channel);
+    pcnt_del_unit(unit);
+}
+
+static void IRAM_ATTR answer_isr(void *arg)
 {
     (void)arg;
-    const int byte = s_answer_byte;
+    if (s_slave_on) {
+        slave_edge();
+        return;
+    }
     /* The clock is still low just after the falling edge that starts the other side's byte. High: an edge of this board's own byte (its
      * interrupt held off until the byte was over), or a later one of a byte already answered. */
-    if (byte < 0 || gpio_get_level(PIN_SC)) return;
+    if (gpio_get_level(PIN_SC)) return;
+    const int byte = s_answer_byte;
+    if (byte < 0) return;
     const uint32_t limit = esp_rom_get_cpu_ticks_per_us() * ANSWER_EDGE_US;
     uint8_t in = 0;
     bool whole = true;
@@ -230,10 +372,19 @@ static void answer_isr(void *arg)
     }
     gpio_set_level(PIN_SO, 1);
     portEXIT_CRITICAL_ISR(&s_byte_lock);
-    if (whole) {
-        s_answer_in = in;
-        s_answer_new = true;
-    }
+    if (!whole) return;
+    s_answer_in = in;
+    s_answer_new = true;
+}
+
+static bool answer_install(void)
+{
+    if (s_answer_installed) return true;
+    const esp_err_t service = gpio_install_isr_service(ESP_INTR_FLAG_LEVEL3);
+    if (service != ESP_OK && service != ESP_ERR_INVALID_STATE) return false;
+    if (gpio_set_intr_type(PIN_SC, GPIO_INTR_NEGEDGE) != ESP_OK || gpio_isr_handler_add(PIN_SC, answer_isr, NULL) != ESP_OK) return false;
+    s_answer_installed = true;
+    return true;
 }
 
 void linkport_answer(int byte)
@@ -241,19 +392,86 @@ void linkport_answer(int byte)
     if (!s_enabled) return;
     if (byte < 0) {
         s_answer_byte = -1;
-        if (s_answer_installed) gpio_intr_disable(PIN_SC);
+        if (s_answer_installed && !s_slave_on) gpio_intr_disable(PIN_SC);
         return;
     }
     if (s_answer_byte == (byte & 0xFF)) return; /* already answering with it */
-    if (!s_answer_installed) {
-        const esp_err_t service = gpio_install_isr_service(0);
-        if (service != ESP_OK && service != ESP_ERR_INVALID_STATE) return;
-        if (gpio_set_intr_type(PIN_SC, GPIO_INTR_NEGEDGE) != ESP_OK || gpio_isr_handler_add(PIN_SC, answer_isr, NULL) != ESP_OK) return;
-        s_answer_installed = true;
-    }
+    if (!answer_install()) return;
     s_answer_new = false;
     s_answer_byte = byte & 0xFF;
     gpio_intr_enable(PIN_SC);
+}
+
+void linkport_slave_start(void (*done)(void *context), void *context)
+{
+    if (!s_enabled || !answer_install()) return;
+    gpio_intr_disable(PIN_SC);
+    s_slave_done = done;
+    s_slave_context = context;
+    s_slave_count = 0;
+    s_slave_reply_after = UINT32_MAX;
+    s_slave_written = s_slave_read = 0;
+    s_slave_lost = 0;
+    s_slave_broken = 0;
+    s_bit.bits = 0;
+    s_edge_bit_min = s_edge_gap_min = UINT32_MAX;
+    s_edge_bit_max = 0;
+    s_quiet_cycles = esp_rom_get_cpu_ticks_per_us() * SLAVE_QUIET_US;
+    slave_count_init();
+    if (s_count) pcnt_unit_get_count(s_count, &s_count_last);
+    gpio_set_level(PIN_SO, 1);
+    s_slave_on = true;
+    gpio_intr_enable(PIN_SC);
+}
+
+void linkport_slave_stop(void)
+{
+    if (!s_slave_on) return;
+    s_slave_on = false;
+    s_slave_done = NULL;
+    if (s_answer_byte < 0) gpio_intr_disable(PIN_SC);
+}
+
+void linkport_slave_reply(uint8_t byte, uint32_t after)
+{
+    /* Its first bit goes out on the byte's first falling edge. Not before: the byte before is counted at its last falling edge, and the
+     * other side reads that byte's last bit on the rising edge after it. */
+    s_slave_reply = byte;
+    __sync_synchronize();
+    s_slave_reply_after = after;
+}
+
+bool linkport_slave_take(uint8_t *in, uint8_t *sent, bool *set)
+{
+    const uint32_t read = s_slave_read;
+    if (read == s_slave_written) return false;
+    __sync_synchronize();
+    *in = s_slave_queue[read % SLAVE_QUEUE].in;
+    *sent = s_slave_queue[read % SLAVE_QUEUE].sent;
+    *set = s_slave_queue[read % SLAVE_QUEUE].set;
+    s_slave_read = read + 1;
+    return true;
+}
+
+uint32_t linkport_slave_lost(void)
+{
+    return s_slave_lost;
+}
+
+uint32_t linkport_slave_broken(void)
+{
+    return s_slave_broken;
+}
+
+void linkport_slave_edges(uint32_t *bit_min_us, uint32_t *bit_max_us, uint32_t *gap_min_us)
+{
+    const uint32_t per_us = esp_rom_get_cpu_ticks_per_us();
+    const uint32_t bit_min = s_edge_bit_min, bit_max = s_edge_bit_max, gap_min = s_edge_gap_min;
+    s_edge_bit_min = s_edge_gap_min = UINT32_MAX;
+    s_edge_bit_max = 0;
+    *bit_min_us = bit_min == UINT32_MAX ? 0 : bit_min / per_us;
+    *bit_max_us = bit_max / per_us;
+    *gap_min_us = gap_min == UINT32_MAX ? 0 : gap_min / per_us;
 }
 
 bool linkport_answer_taken(uint8_t *in)
@@ -306,6 +524,45 @@ bool linkport_answer_taken(uint8_t *in)
 {
     (void)in;
     return false;
+}
+
+void linkport_slave_start(void (*done)(void *context), void *context)
+{
+    (void)done;
+    (void)context;
+}
+
+void linkport_slave_stop(void)
+{
+}
+
+void linkport_slave_reply(uint8_t byte, uint32_t after)
+{
+    (void)byte;
+    (void)after;
+}
+
+bool linkport_slave_take(uint8_t *in, uint8_t *sent, bool *set)
+{
+    (void)in;
+    (void)sent;
+    (void)set;
+    return false;
+}
+
+uint32_t linkport_slave_lost(void)
+{
+    return 0;
+}
+
+uint32_t linkport_slave_broken(void)
+{
+    return 0;
+}
+
+void linkport_slave_edges(uint32_t *bit_min_us, uint32_t *bit_max_us, uint32_t *gap_min_us)
+{
+    *bit_min_us = *bit_max_us = *gap_min_us = 0;
 }
 
 #endif

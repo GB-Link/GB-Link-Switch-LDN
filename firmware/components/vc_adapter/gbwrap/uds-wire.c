@@ -15,6 +15,8 @@ static const unsigned kBlockSize[UDS_WIRE_BLOCKS] = {17, 424, 200};
 // units past it come only after the 3DS has our block; the last three of every block are its padding or the next block's preamble,
 // so they are filled in.
 #define UDS_WIRE_BURST_SLACK 3
+// GB-Link merge: after a battle's blocks, how far our stream goes past the 3DS's units read once its PASS is over (see there)
+#define UDS_WIRE_BATTLE_TAIL 2
 
 static void _trace(struct UDSWire* wire, const char* format, ...) {
 	if (!wire->cable.port.trace) {
@@ -100,12 +102,72 @@ static bool _countReady(void* context) {
 	return wire->inner.ready(wire->inner.context);
 }
 
+// GB-Link merge: diagnostic (to be removed): the units of a receptionist's talk, each way, and a unit the session refused.
+#define TRACE_UNITS 48
+
+// GB-Link merge: diagnostic (to be removed): every unit each way by its stream position, and 1.5 s after a party exchange's patch lists a
+// dump of both streams from the 3DS's random-number list on, with the positions the wire chose (T, our data, T2).
+#define CAP_UNITS 2048
+static uint8_t s_capOut[CAP_UNITS], s_capIn[CAP_UNITS];
+static unsigned s_capFrom, s_capT1, s_capData, s_capT2;
+static uint32_t s_capDueMs;
+static bool s_capDue;
+
+static void _capDump(struct UDSWire* wire, const char* name, const uint8_t* stream, unsigned from, unsigned end) {
+	static const char kHex[] = "0123456789ABCDEF";
+	unsigned at;
+	for (at = from; at < end; at += 64) {
+		char hex[129];
+		unsigned i, n = end - at < 64 ? end - at : 64;
+		for (i = 0; i < n; ++i) {
+			uint8_t b = stream[(at + i) % CAP_UNITS];
+			hex[2 * i] = kHex[b >> 4];
+			hex[2 * i + 1] = kHex[b & 15];
+		}
+		hex[2 * n] = 0;
+		_trace(wire, "cap %s %u: %s", name, at, hex);
+	}
+}
+
+static void _capPoll(struct UDSWire* wire, uint32_t nowMs) {
+	if (!s_capDue) {
+		return;
+	}
+	if (!s_capDueMs) {
+		s_capDueMs = (nowMs + 1500) | 1;
+		return;
+	}
+	if ((int32_t) (nowMs - s_capDueMs) < 0) {
+		return;
+	}
+	s_capDue = false;
+	unsigned from = s_capFrom > 16 ? s_capFrom - 16 : 0;
+	unsigned last = s_capT2 + 260;
+	unsigned outEnd = wire->sentUnits < last ? wire->sentUnits : last;
+	unsigned inEnd = wire->recvUnits < last ? wire->recvUnits : last;
+	if (outEnd > from + CAP_UNITS) {
+		outEnd = from + CAP_UNITS;
+	}
+	if (inEnd > from + CAP_UNITS) {
+		inEnd = from + CAP_UNITS;
+	}
+	_trace(wire, "cap: list %u, T %u, our data %u, T2 %u; units %u out %u in", s_capFrom, s_capT1, s_capData, s_capT2, wire->sentUnits,
+	       wire->recvUnits);
+	_capDump(wire, "out", s_capOut, from, outEnd);
+	_capDump(wire, "in", s_capIn, from, inEnd);
+}
+
 static bool _countQueue(void* context, uint8_t byte) {
 	struct UDSWire* wire = context;
 	if (!wire->inner.queue(wire->inner.context, byte)) {
+		_trace(wire, "unit out %02X REFUSED by the session (%u out)", byte, wire->sentUnits);
 		return false;
 	}
+	s_capOut[wire->sentUnits % CAP_UNITS] = byte; // GB-Link merge: diagnostic (to be removed)
 	++wire->sentUnits;
+	if (wire->sentUnits <= TRACE_UNITS) {
+		_trace(wire, "unit out #%u %02X (phase %d, debt %u)", wire->sentUnits, byte, wire->phase, wire->readDebt);
+	}
 	return true;
 }
 
@@ -119,7 +181,18 @@ static bool _countPop(void* context, uint8_t* byte) {
 	if (!wire->inner.pop(wire->inner.context, byte)) {
 		return false;
 	}
+	s_capIn[wire->recvUnits % CAP_UNITS] = *byte; // GB-Link merge: diagnostic (to be removed)
 	++wire->recvUnits;
+	if (wire->recvUnits <= TRACE_UNITS) { // GB-Link merge: diagnostic (to be removed)
+		_trace(wire, "unit in #%u %02X (phase %d, debt %u)", wire->recvUnits, *byte, wire->phase, wire->readDebt);
+	}
+	if (wire->rnWatch && *byte == 0xFD) {
+		// GB-Link merge: the 3DS's first fd after a master's sync, wherever it is read (the sync's tail, a debt, a block): the start of
+		// its random-number list, T (see _rnMaster)
+		wire->rnWatch = false;
+		wire->rnFirstSeen = true;
+		wire->rnFirst = wire->recvUnits - 1;
+	}
 	return true;
 }
 
@@ -187,6 +260,15 @@ void udsWireSetCartEcho(struct UDSWire* wire, bool enabled) {
 	wire->cartEcho = enabled;
 }
 
+// GB-Link merge
+void udsWireSetMaster(struct UDSWire* wire, bool master) {
+	wire->master = master;
+	// After a sync a master's random-number list may come at once, and the 3DS's game copies it from one unit before its own list's
+	// start, skipping fd but, in Gen 2, not 00 (see _rnMaster): the zero bytes the 3DS ignores in every sync's last loop go as fd.
+	wire->cable.syncZero = master ? 0xFD : 0x00;
+	wire->rnWatch = false;
+}
+
 static void _menuEnd(struct UDSWire* wire, uint32_t nowMs) { // GB-Link merge: nowMs
 	if (wire->pendingZero) {
 		// Not the next cycle's stale byte after all: the transfer the cartridge makes once the choice is settled.
@@ -223,8 +305,13 @@ static void _armEcho(struct UDSWire* wire, uint32_t nowMs) {
 	}
 }
 
+static void _enterMenu(struct UDSWire* wire); // GB-Link merge
+static void _menuByte(struct UDSWire* wire, uint8_t byte);
+static void _battleTurnOver(struct UDSWire* wire); // GB-Link merge
+
 void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 	struct UDSUnitPort* port = &wire->cable.port;
+	_capPoll(wire, nowMs); // GB-Link merge: diagnostic (to be removed)
 	bool ready = port->ready(port->context);
 
 	if (!ready) {
@@ -237,6 +324,7 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 		wire->outstanding = false;
 		wire->readDebt = 0;
 		wire->echoWanted = false;
+		wire->battle = false; // GB-Link merge
 		return;
 	}
 	if (wire->phase == UDS_WIRE_DOWN) {
@@ -278,6 +366,16 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 		}
 		if (status == UDS_CABLE_DONE) {
 			wire->syncDone = true;
+			if (wire->battle && wire->syncPart != UDS_WIRE_SYNC_LOOPS12) {
+				_battleTurnOver(wire); // GB-Link merge: the cartridge's side was over first (see _battleSyncByte)
+			}
+			if (wire->heldMenu) {
+				const uint8_t held = wire->heldMenu; // GB-Link merge (see _syncByte)
+				wire->heldMenu = 0;
+				_trace(wire, "menu: the cartridge's %02X, kept while the 3DS's side of the sync finished, goes now", held);
+				_enterMenu(wire);
+				_menuByte(wire, held);
+			}
 		} else if (status == UDS_CABLE_TIMED_OUT) {
 			// Nobody answered: let the cartridge see an idle line, as its own timeout would end the sync.
 			wire->phase = UDS_WIRE_DOWN;
@@ -286,9 +384,43 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 	} else if (wire->phase == UDS_WIRE_MENU && nowMs - wire->lastExchangeMs > UDS_WIRE_GAP_MS) {
 		_menuEnd(wire, nowMs); // GB-Link merge: nowMs
 	} else if (wire->phase == UDS_WIRE_PASS && nowMs - wire->lastExchangeMs > UDS_WIRE_GAP_MS) {
+		if (wire->master && wire->recvUnits > wire->sentUnits) {
+			// GB-Link merge: units of the 3DS's that have no unit of ours: a block of its waits for every one of them before its game
+			// goes on (a mail exchange left short stalls both games), and a cartridge that clocks itself has no exchange left to send
+			// them with. Stand-ins go out for them.
+			const unsigned owed = wire->recvUnits - wire->sentUnits;
+			for (unsigned i = 0; i < owed; ++i) {
+				port->queue(port->context, 0x00);
+			}
+			port->flush(port->context);
+			_trace(wire, "pass: %u units the 3DS was owed sent as stand-ins", owed);
+		} else if (wire->master && wire->sentUnits + 1 > wire->recvUnits) {
+			// GB-Link merge: the other way round, units of ours whose partners have not come yet (frames of the 3DS's lost on the air
+			// and sent again). They belong to this phase, and are dropped as they arrive: read by the next sync, they would put it
+			// that many units behind the 3DS for good, and an answer of the 3DS's to an earlier sync would be taken for this one's.
+			// (Both counts start after our first unit and with the 3DS's, so the streams are level at one more received than sent.)
+			const unsigned late = wire->sentUnits + 1 - wire->recvUnits;
+			wire->readDebt += late;
+			_trace(wire, "pass: %u units of the 3DS's for it still to come; dropped as they arrive", late);
+		} else if (wire->battle && wire->recvUnits + UDS_WIRE_BATTLE_TAIL > wire->sentUnits) {
+			// GB-Link merge: a battle's clock reads the cartridge only once the battle's opening is over (uds_battle.h), but the 3DS's
+			// game exchanges twice more after its patch lists, the second time only once a unit of ours has come for it, and takes
+			// whatever unit comes as their partner: with the cartridge's first action there, the 3DS leaves the battle. A cable's
+			// cartridge answers them with the last byte of its block, 00, again. Stand-ins do that: the first of the two is in by now,
+			// and they go one unit past the second, where our stream stood before the block.
+			const unsigned owed = wire->recvUnits + UDS_WIRE_BATTLE_TAIL - wire->sentUnits;
+			for (unsigned i = 0; i < owed; ++i) {
+				port->queue(port->context, 0x00);
+			}
+			port->flush(port->context);
+			_trace(wire, "battle: %u stand-ins for the 3DS's exchanges after its blocks", owed);
+		}
 		wire->phase = UDS_WIRE_IDLE;
 		wire->mailMode = false;
-		wire->strandedPending = true;
+		// GB-Link merge: not in a battle, whose clock reads the cartridge only once the battle's opening is over (uds_battle.h): the
+		// stand-ins above go in place of its last byte of the blocks, and the first byte read is the cartridge's first action, which
+		// starts that turn's sync.
+		wire->strandedPending = !wire->battle;
 		wire->outstanding = false;
 		wire->preloadHost = false;
 		wire->blockStoring = false;
@@ -332,8 +464,13 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 		// returns as soon as a reply is in the D range: an assumed D0 ended it before the 3DS's game had reached its own menu (a Gen 1 game
 		// in a Time Capsule trade), the Gen 2 game walked on and the 3DS waited at its menu for ever. Until a selection of the 3DS's has been
 		// read the cartridge is told it has no data and goes on asking, as on a cable with no partner.
+		// GB-Link merge: a cartridge the board clocks is told 00 instead, as the 3DS's game in its sync's last loop would: an FE has
+		// Serial_ExchangeByte send the same byte again, and the third byte of a Serial_ExchangeSyncBytes cycle is 00
+		// (wLinkPlayerSyncBuffer + 2, never written), which the menu holds. A cartridge an FE caught there sent nothing else, and
+		// the 3DS's game, a master that sends its next unit only once ours has come, waited for ever. A 00 lets the cycle go on,
+		// and every one of its Dx goes out.
 		if (wire->gen2 && !wire->menuHostKnown) {
-			return UDS_WIRE_NO_DATA;
+			return wire->master ? UDS_WIRE_NO_DATA : 0x00;
 		}
 		return wire->menuHost;
 	case UDS_WIRE_PASS:
@@ -367,7 +504,9 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 			return UDS_WIRE_NO_DATA;
 		}
 		host = wire->rx[wire->rxHead];
-		if (!wire->blockStoring && !wire->mailMode && host == 0xFD) {
+		// GB-Link merge: not a master's random-number list, which player 1 does not use, and which the 3DS paces by our units: held
+		// while the padding waits for the cartridge's own list (_rnMaster), both would wait for ever.
+		if (!wire->blockStoring && !wire->mailMode && host == 0xFD && !(wire->master && wire->blockIndex % UDS_WIRE_BLOCKS == 0)) {
 			// The cartridge is ignoring replies until an fd; once it has one it stores what follows, and a reply that is not there
 			// is stored as FE. Hold the fd (the cartridge ignores FE and goes on sending fd) until the whole block is in the buffer,
 			// so that every byte after it can be served.
@@ -392,13 +531,24 @@ static void _blockStored(struct UDSWire* wire) {
 	if (wire->blockRemaining && --wire->blockRemaining == 0) {
 		_trace(wire, "block %u done (%u replies were FE inside it)", wire->blockIndex, wire->blockUnderruns);
 		wire->blockStoring = false;
+		wire->blockSkip += wire->blockLate; // GB-Link merge: the units the window did not reach, the end of the 3DS's block
+		wire->blockLate = 0;
 		++wire->blockIndex;
+		if (wire->blockIndex % UDS_WIRE_BLOCKS == 0) {
+			s_capDue = true; // GB-Link merge: diagnostic (to be removed)
+			s_capDueMs = 0;
+		}
 		wire->blockUnderruns = 0;
 		if (wire->blockIndex % UDS_WIRE_BLOCKS == 1) {
 			wire->rnCovered = false; // the list of the next cycle is covered afresh
 		}
+		if (!wire->master && wire->gen2 && wire->blockIndex % UDS_WIRE_BLOCKS == 0 && wire->syncHigh == 0x80) {
+			// GB-Link merge: a Colosseum's patch lists (its syncs are SERIAL_BATTLE's, 8x) were its last block: its battle starts
+			wire->battle = true;
+		}
 		if (wire->gen2 && wire->blockIndex % UDS_WIRE_BLOCKS == 0) {
 			wire->mailData = wire->mailPre = false;
+			wire->mailLead = false; // GB-Link merge
 				wire->mailMode = true; // the patch lists were the third block; in the Trade Center a fourth follows
 		}
 	}
@@ -420,6 +570,9 @@ static bool _padAllowed(const struct UDSWire* wire) {
 	}
 	if (wire->rnCovered && wire->blockIndex % UDS_WIRE_BLOCKS == 0) {
 		// The 3DS's list is under way (it runs ahead of ours), and its player block comes after the list's last position: stop there.
+		if (wire->master && wire->rnSuppress && !wire->rnNumbers) {
+			return wire->sentUnits < wire->rnTarget; // GB-Link merge: a master's list goes there (_rnMaster)
+		}
 		return wire->sentUnits < wire->rnListEnd;
 	}
 	if (wire->blockIndex % UDS_WIRE_BLOCKS != 0 && !wire->blockStoring && !wire->mailMode) {
@@ -461,10 +614,15 @@ static void _alignBlock(struct UDSWire* wire) {
 		wire->dataFirst = true;
 		wire->rnSuppress = false; // the cartridge's list is over (see above)
 		wire->blockDrop = 0;
+		s_capT1 = t; // GB-Link merge: diagnostic (to be removed)
+		s_capData = wire->dataTarget;
 		_trace(wire, "block %u: the 3DS's starts at unit %u; our data will start at %u", wire->blockIndex, t, wire->dataTarget);
 		return;
 	}
 	unsigned target = t ? t - 1 : 0;
+	if (wire->blockIndex % UDS_WIRE_BLOCKS == 2) {
+		s_capT2 = t; // GB-Link merge: diagnostic (to be removed)
+	}
 	unsigned preamble = wire->blockIndex % UDS_WIRE_BLOCKS == 1 ? UDS_WIRE_PREAMBLE : UDS_WIRE_PATCH_PREAMBLE;
 	if (wire->sentUnits <= target) {
 		unsigned fill = target - wire->sentUnits;
@@ -479,6 +637,46 @@ static void _alignBlock(struct UDSWire* wire) {
 		wire->blockDrop = late < preamble ? late : preamble;
 		_trace(wire, "block %u: the 3DS's starts at unit %u; ours would start %u late, leaving out %u of its preamble fd%s", wire->blockIndex, t, late,
 		       wire->blockDrop, late > preamble ? " (STILL LATE: the end of the block is lost)" : "");
+	}
+}
+
+// GB-Link merge: a cartridge that clocks the link itself is player 1, and its random-number list is the one both games use. The 3DS's
+// game copies it from the 17 units of ours it stores from T-1 (T: its list's first fd), skipping what is in front of the numbers: fd
+// and fe, and 00 in Gen 1 only (pokered CableClub_DoBattleOrTradeAgain, pokecrystal Link_CopyRandomNumbers). Up to the cartridge's
+// numbers everything therefore goes out as fd, the zero bytes player 1 sends ahead of its list included, and the padding
+// stops at T+UDS_WIRE_RN_AT; the numbers go from there, which leaves the window three units to spare at each end. The cartridge's
+// bytes lag one exchange (see _alignBlock): its numbers are the ten after its fd, the last in the exchange after its window.
+static void _rnMaster(struct UDSWire* wire, uint8_t byte, bool retry) {
+	struct UDSUnitPort* port = &wire->cable.port;
+	if (wire->rnSuppress && wire->rnSeenFd && byte != 0xFD) {
+		if (!wire->rnNumbers) {
+			unsigned fill = 0;
+			while (wire->sentUnits < wire->rnTarget && fill < UDS_WIRE_RX) {
+				port->queue(port->context, 0xFD);
+				++fill;
+			}
+			const unsigned t = wire->rnTarget - UDS_WIRE_RN_AT;
+			_trace(wire, "block 0: the cartridge's list goes from unit %u, the 3DS's started at %u%s", wire->sentUnits, t,
+			       wire->sentUnits > t + 2 * UDS_WIRE_RN_AT ? " (STILL LATE: the 3DS's game does not get the whole list)" : "");
+		}
+		port->queue(port->context, byte);
+		if (++wire->rnNumbers >= UDS_WIRE_RN_NUMBERS) {
+			wire->rnSuppress = false;
+		}
+		return;
+	}
+	if (byte == 0xFD || wire->rnCovered) {
+		if (byte == 0xFD && wire->rnSuppress) {
+			wire->rnSeenFd = true;
+		}
+		if (_padAllowed(wire)) {
+			port->queue(port->context, 0xFD);
+		}
+	} else if (!retry) {
+		// A real exchange ahead of the 3DS's list, sent once: a zero byte as fd (player 1's ahead of its list), anything else as it
+		// is (Gen 2's room confirm, Link_EnsureSync, is a raw exchange too).
+		port->queue(port->context, byte ? byte : 0xFD);
+		++wire->pending;
 	}
 }
 
@@ -517,6 +715,19 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 			wire->blockUnderruns = 0;
 			wire->pending = 0;
 			_trace(wire, "block %u opens, %u units buffered", wire->blockIndex, wire->rxCount);
+			if (wire->master && wire->blockIndex % UDS_WIRE_BLOCKS == 0 && !wire->rnCovered) {
+				// GB-Link merge: not held (see _preload), the 3DS's first fd can be served as soon as it is in: it was at T.
+				const unsigned t = wire->rnFirstSeen ? wire->rnFirst : _headPosition(wire) - 1;
+				wire->rnCovered = true;
+				wire->rnListEnd = t + UDS_WIRE_RN_POSITIONS - 1;
+				wire->rnTarget = t + UDS_WIRE_RN_AT;
+				wire->rnSuppress = true;
+				wire->rnSeenFd = false;
+				wire->rnNumbers = 0;
+				s_capFrom = t; // GB-Link merge: diagnostic (to be removed)
+				_trace(wire, "block %u: the 3DS's list started at unit %u (units: %u received, %u sent)", wire->blockIndex, t,
+				       wire->recvUnits, wire->sentUnits);
+			}
 		}
 	} else if (wire->preloadFill) {
 		if (!wire->mailMode || wire->mailData) {
@@ -529,23 +740,42 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 	} else if (storing) {
 		// No unit in the buffer inside the data: the cartridge stores an FE. The block is damaged by that one byte; the 3DS's
 		// next unit is dropped so that the rest does not shift.
+		// GB-Link merge: not inside a block for a cartridge that clocks itself, whose reply can miss its exchange with the unit
+		// there. The games skip every FE when they copy a received block (pokecrystal Link_CopyOTData, the patch and random-number
+		// loops), so the unit is served at the next exchange and the block stays whole; the units the window then does not reach
+		// (the end of the 3DS's block, its padding) are dropped once it is over (_blockStored).
 		++wire->blockUnderruns;
-		++wire->blockSkip;
+		if (!wire->master || wire->blockIndex % UDS_WIRE_BLOCKS == 0) {
+			++wire->blockSkip; // (a master's block 0 too: player 1 does not use the 3DS's list, and its fd must not reach the next block)
+		} else {
+			++wire->blockLate;
+		}
 		_blockStored(wire);
+	} else if (wire->master && wire->mailMode && wire->mailData) {
+		// GB-Link merge: a reply that missed its exchange inside the mail data, which the game copies as it is: the FE stands in
+		// for the unit, dropped when it is served, as a missing one is above.
+		++wire->blockSkip;
 	}
 	if (!storing && !wire->mailMode && !wire->rnCovered && wire->blockIndex % UDS_WIRE_BLOCKS == 0 && wire->rxCount && wire->rx[wire->rxHead] == 0xFD) {
 		// The 3DS's random-number list is starting (its first fd is next in line). The list is of no consequence (the hook wrapper's
 		// trades leave the 3DS's all fd), so the cartridge's own units for it are not sent: fd stand in for them, as many as the 3DS
 		// needs to go on (see _padAllowed), so that the stream stays level with the 3DS's for the player block that follows.
 		wire->rnCovered = true;
+		s_capFrom = _headPosition(wire); // GB-Link merge: diagnostic (to be removed)
 		wire->rnListEnd = _headPosition(wire) + UDS_WIRE_RN_POSITIONS - 1; // its 7 fd and 10 numbers
 		wire->rnSuppress = true;
 		wire->rnSeenFd = false;
 		wire->rnNumbers = 0;
+		wire->rnTarget = (wire->master && wire->rnFirstSeen ? wire->rnFirst : _headPosition(wire)) + UDS_WIRE_RN_AT; // GB-Link merge
 		_trace(wire, "block %u: the 3DS's list starts (units: %u received, %u sent); dropping the cartridge's own", wire->blockIndex, wire->recvUnits, wire->sentUnits);
 	}
 	if (opening && wire->blockIndex % UDS_WIRE_BLOCKS != 0) {
+		if (wire->master && wire->rnSuppress) {
+			_rnMaster(wire, byte, retry); // GB-Link merge: a master's tenth number comes with the exchange that ends this ignoring
+		}
 		_alignBlock(wire); // the cartridge's ignoring fd: the units in front of its block are decided there
+	} else if (wire->master && !wire->mailMode && (wire->rnSuppress || wire->blockIndex % UDS_WIRE_BLOCKS == 0)) {
+		_rnMaster(wire, byte, retry); // GB-Link merge
 	} else if (wire->rnSuppress) {
 		// The cartridge's own list (fd preamble, then ten numbers, all below fd) is not sent.
 		if (byte == 0xFD) {
@@ -582,6 +812,17 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 	} else if (storing && wire->blockDrop && byte == 0xFD) {
 		--wire->blockDrop; // a preamble fd of a block that would otherwise start late (see _alignBlock)
 	} else if (storing || wire->mailMode) {
+		if (wire->master && wire->mailMode && !wire->mailLead && byte == UDS_WIRE_MAIL_PREAMBLE_BYTE) {
+			// GB-Link merge: the 3DS stores our mail from one unit before its own $20 run, which comes after its leftovers, and
+			// its mail goes on only once it has a unit of ours for each of its own. A cartridge that clocks itself starts its mail
+			// as soon as its patch lists are over: $20 stand-ins in front of its run make up the difference, so that the 3DS's
+			// window opens inside one unbroken run whatever the exact count, and both streams stay level.
+			for (unsigned i = 0; i < UDS_WIRE_MAIL_LEAD; ++i) {
+				port->queue(port->context, UDS_WIRE_MAIL_PREAMBLE_BYTE);
+			}
+			wire->mailLead = true;
+			_trace(wire, "mail: %u stand-ins in front of the cartridge's own run", UDS_WIRE_MAIL_LEAD);
+		}
 		port->queue(port->context, byte);
 	} else if (byte == 0xFD) {
 		// The cartridge waits for a block, sending fd: they are padding, sent only as the 3DS needs them (see _padAllowed).
@@ -600,6 +841,7 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 
 static void _enterPass(struct UDSWire* wire) {
 	wire->phase = UDS_WIRE_PASS;
+	wire->battle = false; // GB-Link merge
 	wire->outstanding = false;
 	wire->preloadHost = false;
 	wire->blockStoring = false;
@@ -607,10 +849,12 @@ static void _enterPass(struct UDSWire* wire) {
 	wire->blockRemaining = 0;
 	wire->blockUnderruns = 0;
 	wire->blockSkip = 0;
+	wire->blockLate = 0; // GB-Link merge
 	wire->blockDrop = 0;
 	wire->dataAligning = wire->dataFirst = false;
 	wire->mailMode = false;
 	wire->mailData = wire->mailPre = false;
+	wire->mailLead = false; // GB-Link merge
 	wire->rnCovered = wire->rnSuppress = false;
 	wire->rxHead = wire->rxCount = 0;
 	wire->pending = 0;
@@ -624,8 +868,15 @@ static void _startSync(struct UDSWire* wire, uint32_t nowMs, uint8_t byte, uint8
 	wire->cartNybble = byte & 0x0F;
 	wire->syncHigh = byte & 0xF0;
 	udsCableSetSyncHigh(&wire->cable, wire->syncHigh);
+	if (wire->syncHigh != 0x80) {
+		wire->battle = false; // GB-Link merge: a battle's turns are 8x; any other sync is not one
+	}
+	wire->cable.syncPatient = wire->battle; // GB-Link merge
 	wire->hostNybble = -1;
 	wire->syncDone = false;
+	wire->rnWatch = wire->master; // GB-Link merge
+	wire->rnFirstSeen = false;
+	wire->heldMenu = 0; // GB-Link merge
 	wire->syncPart = UDS_WIRE_SYNC_LOOPS12;
 	wire->zeros = 0;
 	wire->stale = stale;
@@ -636,6 +887,7 @@ static void _startSync(struct UDSWire* wire, uint32_t nowMs, uint8_t byte, uint8
 
 static void _enterMenu(struct UDSWire* wire) {
 	wire->phase = UDS_WIRE_MENU;
+	wire->battle = false; // GB-Link merge
 	wire->pendingZero = false;
 	wire->hostPress = false;
 	wire->cartPress = false;
@@ -654,6 +906,7 @@ static void _menuByte(struct UDSWire* wire, uint8_t byte) {
 		wire->menuCart = byte;
 	}
 	if (wire->readDebt >= UDS_WIRE_MENU_AHEAD) {
+		_trace(wire, "menu: %02X held, %u units owed", byte, wire->readDebt); // GB-Link merge: diagnostic (to be removed)
 		return; // the 3DS is behind: do not run ahead of its units (the send window is small)
 	}
 	// The cartridge is not shown the 3DS's unit that pairs with this one (it is told the 3DS's selection instead); the unit is
@@ -680,7 +933,36 @@ static void _idle(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 	}
 }
 
+// GB-Link merge: a Gen 2 battle's turn (_LinkBattleSendReceiveAction): the cartridge sends its action (8x) every frame until it has
+// the 3DS's, for ten frames more, then 00 for ten (LinkDataReceived), and goes on with the turn. The 3DS's action is given until the
+// cartridge's first 00 (LOOPS12), 00 after it; once the 3DS's side of the sync is over too the turn is, and the line is idle until
+// the cartridge's next action starts the next turn's sync. Nothing but those zeros follows a turn's sync, so none of its bytes starts
+// a raw exchange (PASS), and the zeros are not counted: the board's battle clock hands on each of the cartridge's bytes once a frame
+// at most and can miss one (uds_battle.h). Its next action, while the 3DS's side of this turn is still finishing, waits: it comes
+// again every frame.
+static void _battleTurnOver(struct UDSWire* wire) {
+	wire->phase = UDS_WIRE_IDLE;
+	wire->idleZeroSent = true;
+	wire->strandedPending = false;
+	wire->outstanding = false;
+	wire->preloadHost = false;
+}
+
+static void _battleSyncByte(struct UDSWire* wire, uint8_t byte) {
+	if (wire->syncPart == UDS_WIRE_SYNC_LOOPS12 && byte == 0x00) {
+		wire->syncPart = UDS_WIRE_SYNC_LOOP3;
+		wire->zeros = 1;
+	}
+	if (wire->syncPart != UDS_WIRE_SYNC_LOOPS12 && wire->syncDone) {
+		_battleTurnOver(wire);
+	}
+}
+
 static void _syncByte(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
+	if (wire->battle) {
+		_battleSyncByte(wire, byte); // GB-Link merge
+		return;
+	}
 	switch (wire->syncPart) {
 	case UDS_WIRE_SYNC_LOOPS12:
 		if (byte == 0x00) {
@@ -700,6 +982,15 @@ static void _syncByte(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 		return;
 	case UDS_WIRE_SYNC_DONE:
 		if (!wire->syncDone) {
+			if (wire->master && _isSync(wire, byte) && byte != (uint8_t) (wire->syncHigh | wire->cartNybble)) {
+				// GB-Link merge: a master has gone on to its next sync (it does not wait) while the 3DS's tail of this one is still being
+				// read: the tail ends at the 3DS's next sync, whose units are left for the one the cartridge has started (udsCableSync).
+				wire->cable.syncTailStrict = true;
+			} else if (wire->master && _isMenu(byte)) {
+				// GB-Link merge: so has a master gone on to a menu (Gen 2's room confirm, Link_EnsureSync, after the receptionist's sync).
+				// It sends the byte only until the 3DS's reaches it, which can be before this sync is done here: kept, and sent then.
+				wire->heldMenu = byte;
+			}
 			return; // the 3DS side is still finishing; the cartridge keeps getting FE and retrying
 		}
 		if (_isSync(wire, byte)) {
@@ -711,11 +1002,17 @@ static void _syncByte(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 			// Raw exchange from here, which begins with the byte the cartridge's serial register held before the sync. This byte is
 			// an exchange like any other (a plain transfer start such as a zero byte is not retried after FE, so it must not be dropped).
 			_enterPass(wire);
-			_sendOwed(wire, wire->stale);
+			_sendOwed(wire, wire->master && !wire->stale ? 0xFD : wire->stale); // GB-Link merge: a master's zero as fd (udsWireSetMaster)
 			_pass(wire, nowMs, byte);
 		}
 		return;
 	}
+}
+
+// GB-Link merge
+void udsWireNoReply(struct UDSWire* wire) {
+	wire->preloadHost = false;
+	wire->preloadFill = false;
 }
 
 void udsWireExchanged(struct UDSWire* wire, uint32_t nowMs, uint8_t masterByte) {

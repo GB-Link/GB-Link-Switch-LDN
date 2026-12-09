@@ -16,6 +16,8 @@ to get a real cartridge trading with a 3DS: `firmware/esp32-uds-bridge/main/` at
 | `keys.c`, `keys.h` | The 3DS key, stored on the board and never read back |
 | `diag.c`, `diag.h`, `uds_wire.h` | Memory reports, and the message types the files above share |
 | `uds_host.c`, `uds_host.h` | GB-Link's own: the board hosts a room for a 3DS to join |
+| `board_cable.c`, `board_cable.h` | GB-Link's own: two boards link their cartridges as a cable would |
+| `player1.c`, `player1.h` | GB-Link's own: the cartridge as the first player, clocking the link itself |
 
 The board's own start-up, console and mode choice are `common/vc_mode.c`, in place of
 VC-Adapter's `main.c`.
@@ -46,17 +48,33 @@ copied over again with the changes carried across:
   the board waits for it again with the radio off. When no room has turned up after about ten
   seconds, the board hosts one itself, a Gen 1 game's as Red and a Gen 2 game's as Gold, and
   the 3DS joins it with Join in its link menu. Three stages are added for this, and the name
-  the 3DS shows is `GBLink`.
+  the 3DS shows is `GBLink`. Two boards find each other the same way, one hosting and the other
+  joining, and then pass their cartridges' bytes to each other as a link cable would
+  (`board_cable.c`). When both are already hosting, the one with the lower address joins the
+  other's room. A 3DS's room is always joined.
+  When a 3DS's room is on the air as the cartridge reaches the receptionist, the board makes
+  the cartridge the first player, as a 3DS that joins a room is, and the 3DS hosting is the
+  second. Link battles need one of each: both games then use the first player's random
+  numbers. The cartridge clocks the link itself from then on (`player1.c`).
 - `linkport.c`, `linkport.h`: the board can also answer a byte the cartridge clocks itself.
   A cartridge at a Cable Club receptionist offers itself as the first player once a frame, and
   answering that offer makes it the second player, which the board's own clock alone could
-  not always do.
+  not always do. Answering it the other way makes it the first player, and the board then
+  answers every byte of the session as the second player would.
 - `gbwrap/uds-room.c` and its header: a room can be given a function that decides which
-  beacons it joins.
+  beacons it joins, and it is told who sent the beacon.
 - `gbwrap/uds-session.c` and its header: the session can also be the host's side.
 - `gbwrap/uds-cable.c` and its header: the first unit can be the host's `EF` instead of `00`.
+  For a cartridge that is the first player, a sync's zero bytes go out as `fd`, and a sync
+  ends at the 3DS's next one when the cartridge has already gone on to it.
 - `gbwrap/uds-wire.c` and its header: when the 3DS chose first in the link menu and its game
   left the menu before the cartridge's did, its next units are no longer answered with the menu
   choice. Before, the table's "Please wait" could hang when the 3DS pressed A first.
-  The cartridge's party block and patch lists also open when the 3DS's last three units have not come yet; they are
-  filled in. A 3DS that joins the board's room (its game is player 1) sends those units only after it has the board's block.
+  The cartridge's party block and patch lists also open when the 3DS's last three units have
+  not come yet; they are filled in. A 3DS that joins the board's room (its game is player 1)
+  sends those units only after it has the board's block.
+  The wire can also serve a cartridge that is the first player (`udsWireSetMaster`). Its
+  random numbers go where the 3DS's game copies them from, and a reply that misses its
+  byte inside a block is served with the next one, since the games skip the missed byte when
+  they read the block. A menu byte that comes while the 3DS's side of a sync is still finishing
+  is kept and sent once it is done.

@@ -15,7 +15,7 @@
 #define UDS_HOST_APP_DATA 16
 
 struct uds_host_hooks {
-    void (*transmit)(const uint8_t *frame, size_t size, uint8_t rate500k); /* a frame for the air */
+    void (*transmit)(const uint8_t *frame, size_t size);                   /* a frame for the air */
     void (*set_beacon)(const uint8_t *frame, size_t size);                 /* the beacon template (radio_set_beacon) */
     void (*joined)(void);                                                   /* a 3DS has its node id: its Pia session may start */
     void (*left)(void);                                                     /* the joined 3DS deauthenticated */
@@ -54,5 +54,8 @@ void uds_host_note_counts(void);
 
 /* The network's application data, which the host's Pia profile carries a value from. */
 const uint8_t *uds_host_app_data(void);
+
+/* The joiner's address (a 3DS's, or another board's: board_cable.h), once it has authenticated. */
+const uint8_t *uds_host_joiner_mac(void);
 
 #endif

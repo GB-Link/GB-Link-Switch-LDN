@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "board_cable.h" /* GB-Link merge */
+#include "uds_battle.h"  /* GB-Link merge */
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -17,8 +19,11 @@
 #include "freertos/queue.h"
 #include "freertos/ringbuf.h"
 #include "freertos/task.h"
+#include "ccm_hw.h"
 #include "keys.h"
+#include "latency.h" /* diagnostic (to be removed) */
 #include "linkport.h"
+#include "player1.h" /* GB-Link merge */
 #include "radio.h"
 #include "uds_host.h" /* GB-Link merge */
 #include "uds_wire.h"
@@ -64,7 +69,8 @@ static const uint16_t kStandaloneName[UDS_NAME_WORDS] = {'G', 'B', '-', 'L', 'i'
 
 /* GB-Link merge: the generation of an international (English, German, French, Spanish, Italian) Virtual Console title's network, 0
  * for any other. The comm id is 0x0017xx10, xx from the title id (PokeUDS games/vc.py, Bl4ckSh4rk's title list): Red, Blue and Yellow
- * are 0x1710 to 0x171E, Gold, Silver and Crystal 0x1726 to 0x1734 (Blue hosts with Red's, Silver with Gold's). The Japanese titles
+ * are 0x1710 to 0x171E, Gold, Silver and Crystal 0x1726 to 0x1734 (Blue hosts with Red's; a Gen 2 title hosts each room under one
+ * id, whatever the title: hosting_start). The Japanese titles
  * (0x170C to 0x170F, 0x1723 to 0x1725) and the Korean ones (0x1735, 0x1736) lay their names out otherwise, and their blocks are not
  * the ones the wire carries. */
 static int vc_generation(uint32_t comm_id)
@@ -79,13 +85,18 @@ static int vc_generation(uint32_t comm_id)
 /* The air, as mGBA's uds-air-radio.c. */
 #define HOP_MS 400
 #define HOST_SILENT_MS 6000
-#define CLIENT_DATA_RATE 22 /* 11 Mbit/s, in 500 kbit/s units: the rate that worked for Azahar as a client */
 #define MAX_HOSTS 8
 
 /* The leave, as mGBA's uds-joiner.h. */
 #define LEAVE_RESEND_MS 150
 #define LEAVE_DELAY_MS 400
 #define REJOIN_HOLD_MS 6000
+
+/* How long a unit waits for the 3DS's ack before it goes again (UDSSessionConfig.unitResendMs; the session's own is 500 ms). A
+ * unit lost on the air holds up every unit after it until then, and the 3DS keeps only some 80 units past the gap, so with 500 ms
+ * a block crawls on at 100 units a second and the 3DS waits half a second or a second at a time. The 3DS acks a unit in some
+ * 30 ms and sends its own units again within some 40 ms. */
+#define VC_UNIT_RESEND_MS 100
 
 static const uint8_t kChannels[3] = {1, 6, 11};
 static const uint8_t kPassphrase[12] = {'T', 'R', 'L', '_', 'N', 'E', 'T', 'W', 'O', 'R', 'K', 0};
@@ -162,6 +173,58 @@ static struct {
     bool leave_resent;
 } s_hosting;
 static void hosting_stop(void);
+/* GB-Link merge: the other end is another board (board_cable.h), not a 3DS: the cartridges are linked by the board cable, and the wire
+ * stays down. A board's address is its own (begin_wrapper), locally administered, 02:47:42 ("GB") and three random bytes; a 3DS has
+ * its maker's. */
+static bool s_board_partner;
+static struct BoardCable s_cable;
+
+/* Diagnostic (to be removed): the board cable's blocks timed step by step (latency.h). The units' flush and arrival times are kept by
+   index, for the acks and the clock's waits; each block's figures are kept when it ends and logged once no block has gone for a while
+   (LAT_LOG_AFTER_US), so that the logging does not hold up the next. */
+#define LAT_UNITS 256
+#define LAT_BLOCKS 4
+#define LAT_LOG_AFTER_US 300000
+struct lat_block {
+    struct lat_stats stats;
+    uint32_t exchanges, not_ready, frames_out, frames_in, units_out, units_in, air_frames, air_bytes;
+    int64_t us;
+};
+static struct {
+    int32_t flushed_index[LAT_UNITS];
+    uint32_t flushed_us[LAT_UNITS];
+    int32_t came_index[LAT_UNITS];
+    uint32_t came_us[LAT_UNITS];
+    uint32_t frame_came_us, frame_taken_us; /* the frame being taken: when the radio gave it, and when the task took it */
+    int64_t last_pass_us, last_exchange_us;
+    bool block;                             /* a block is being timed: g_lat is its */
+    struct lat_block start;                 /* the counts when it began */
+    int64_t ended_us;
+    unsigned kept, lost;
+    struct lat_block done[LAT_BLOCKS];
+    uint32_t air_frames, air_bytes;         /* data frames sent, all told */
+} s_lat;
+static void cable_begin(const uint8_t *mac);
+static void cable_end(const char *why);
+
+static bool board_address(const uint8_t *mac)
+{
+    return mac[0] == 0x02 && mac[1] == 0x47 && mac[2] == 0x42;
+}
+
+/* GB-Link merge: a 3DS's Virtual Console room has been heard (cart_first_role). */
+static bool ds_room_heard(void)
+{
+    for (unsigned i = 0; i < MAX_HOSTS; ++i) {
+        const struct air_host *host = &s_air.hosts[i];
+        if (host->valid && !board_address(host->mac) && vc_generation(host->comm_id)) return true;
+    }
+    return false;
+}
+/* GB-Link merge: the radio looks for a 3DS's room while the cartridge waits at its receptionist (cart_first_role): the channels go round
+   faster, so that all three are heard in time. */
+#define ROLE_HOP_MS 280
+static bool s_role_scan;
 
 /* Who is on the other end of the cartridge's cable (GB_START flag bit 1, see uds_wire.h). XFER: the cartridge is the master and the
  * host sends each transfer it clocked. PICO: the cartridge sits behind a GB-Link Pico in Game Boy mode, which only clocks, so this
@@ -171,6 +234,7 @@ static void hosting_stop(void);
 enum front { FRONT_XFER, FRONT_PICO };
 static uint8_t s_front;
 static struct UDSClock s_clock;
+static struct UdsBattle s_battle; /* GB-Link merge: the clock in a Gen 2 battle, on this board's link port (uds_battle.h) */
 
 /* Where the Pico is. HOST: the host stands in for it (mGBA), or carries a real GB-Link's frames (uds-gblink-relay), inside GB_PICO.
  * PORT: there is no Pico; the board clocks its own link port. With nothing on USB the board starts on its own on the link port
@@ -270,6 +334,12 @@ static void logf_host(const char *format, ...)
     s_send(UDS_EVT_LOG, 0, (const uint8_t *)line, (size_t)length);
 }
 
+/* Diagnostic (to be removed): the session's record of the first blocks (uds-session.c udsSessionDiagPoll). */
+static void sdiag_line(const char *text)
+{
+    logf_host("%s", text);
+}
+
 static void send_status(uint8_t request_type, uint8_t seq, int32_t result)
 {
     uint8_t payload[5] = {request_type};
@@ -305,9 +375,13 @@ static void air_deliver(uint8_t type, uint8_t channel, const uint8_t *transmitte
     }
 }
 
-static void air_transmit(const uint8_t *frame, size_t size, uint8_t rate)
+static void air_transmit(const uint8_t *frame, size_t size)
 {
-    if (radio_tx(frame, size, rate) == ESP_OK) {
+    if (size >= 24 && ((frame[0] >> 2) & 3) == 2) { /* diagnostic (to be removed) */
+        ++s_lat.air_frames;
+        s_lat.air_bytes += size;
+    }
+    if (radio_tx(frame, size) == ESP_OK) {
         ++s_air.frames_sent;
     } else {
         ++s_air.tx_failed;
@@ -372,7 +446,7 @@ static void air_send_assoc_request(void)
     udsBuildAssocRequestBody(body, s_air.host.network_id);
     size_t size = udsBuildMgmtFrame(frame, sizeof(frame), UDS_FC_ASSOC_REQUEST, s_mac, s_air.host.mac, s_air.host.mac,
                                     s_air.tx_sequence++, body, sizeof(body));
-    if (size) air_transmit(frame, size, 0);
+    if (size) air_transmit(frame, size);
 }
 
 /* A frame from the radio: {channel, rssi, flags, mpdu}. */
@@ -431,7 +505,10 @@ static void air_rx(const uint8_t *event, size_t event_length)
             ++s_air.dropped_other;
             return;
         }
-        if (!udsOpenDataFrame(s_air.data_key, m, length, plain, &plain_length, &info)) {
+        const int64_t open_us = esp_timer_get_time(); /* diagnostic (to be removed) */
+        const bool opened = udsOpenDataFrame(s_air.data_key, m, length, plain, &plain_length, &info);
+        lat_add(LAT_DECRYPT, (uint32_t)(esp_timer_get_time() - open_us));
+        if (!opened) {
             ++s_air.dropped_decrypt;
             return;
         }
@@ -457,7 +534,7 @@ static void air_poll(void)
             radio_set_watch((const uint8_t[6]){0, 0, 0, 0, 0, 0});
             logf_host("the host went silent: scanning");
         }
-    } else if (s_now - s_air.last_hop_ms >= HOP_MS) {
+    } else if (s_now - s_air.last_hop_ms >= (s_role_scan ? ROLE_HOP_MS : HOP_MS)) { /* GB-Link merge: s_role_scan */
         s_air.hop_index = (s_air.hop_index + 1) % 3;
         s_air.channel = kChannels[s_air.hop_index];
         radio_set_channel(s_air.channel);
@@ -480,7 +557,7 @@ static void air_send(const uint8_t *datagram, size_t size)
         uint8_t frame[UDS_80211_HEADER + 16];
         size_t length = udsBuildMgmtFrame(frame, sizeof(frame), UDS_FC_AUTH, s_mac, s_air.host.mac, s_air.host.mac,
                                           s_air.tx_sequence++, packet.data, packet.size > 16 ? 16 : packet.size);
-        if (length) air_transmit(frame, length, 0);
+        if (length) air_transmit(frame, length);
         return;
     }
     if (packet.type == UDS_PACKET_DEAUTH) {
@@ -489,15 +566,26 @@ static void air_send(const uint8_t *datagram, size_t size)
             uint8_t frame[UDS_80211_HEADER + 4];
             size_t length = udsBuildMgmtFrame(frame, sizeof(frame), UDS_FC_DEAUTH, s_mac, s_air.host.mac, s_air.host.mac,
                                               s_air.tx_sequence++, packet.data, packet.size > 2 ? 2 : packet.size);
-            if (length) air_transmit(frame, length, 0);
+            if (length) air_transmit(frame, length);
         }
         return;
     }
     if (packet.type == UDS_PACKET_DATA && s_air.have_host) {
         uint8_t *frame = s_buffers->frame;
-        size_t length = udsBuildDataFrame(frame, sizeof(s_buffers->frame), s_air.data_key, packet.data, packet.size, s_mac, s_air.host.mac,
-                                          s_air.host.mac, UDS_DS_TO, s_air.tx_packet_number++, s_air.tx_sequence++);
-        if (length) air_transmit(frame, length, CLIENT_DATA_RATE);
+        /* GB-Link merge: to another board, a group frame, as the host sends its own (uds_host_send_pia), which the host takes from its
+           joiner (uds_host_receive). A board's radio has a twin of its address (radio.h) and acknowledges no unicast frame sent to it,
+           so each unicast frame to a board went out again and again until the radio gave up: some 30 ms each, in place of one.
+           A group frame goes out once; what is lost the session sends again. */
+        static const uint8_t kGroup[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        const int64_t seal_us = esp_timer_get_time(); /* diagnostic (to be removed) */
+        size_t length = s_board_partner ? udsBuildDataFrame(frame, sizeof(s_buffers->frame), s_air.data_key, packet.data, packet.size, s_mac,
+                                                            kGroup, s_air.host.mac, UDS_DS_NONE, s_air.tx_packet_number++,
+                                                            s_air.tx_sequence++)
+                                        : udsBuildDataFrame(frame, sizeof(s_buffers->frame), s_air.data_key, packet.data, packet.size, s_mac,
+                                                            s_air.host.mac, s_air.host.mac, UDS_DS_TO, s_air.tx_packet_number++,
+                                                            s_air.tx_sequence++);
+        lat_add(LAT_ENCRYPT, (uint32_t)(esp_timer_get_time() - seal_us));
+        if (length) air_transmit(frame, length);
     }
 }
 
@@ -512,17 +600,43 @@ static void room_send(void *context, const uint8_t *datagram, size_t size)
 static void session_send(void *context, const uint8_t *frame, size_t size)
 {
     (void)context;
+    const int64_t start_us = esp_timer_get_time(); /* diagnostic (to be removed) */
     if (s_hosting.on) { /* GB-Link merge: as host, to every node for a hello (Pia's prefix: 01, then the kind), else the joiner */
         uds_host_send_pia(frame, size, size > 1 && frame[1] == UDS_FRAME_HELLO);
-        return;
+    } else {
+        udsRoomSendPia(&s_room, frame, size);
     }
-    udsRoomSendPia(&s_room, frame, size);
+    lat_add(LAT_SEND, (uint32_t)(esp_timer_get_time() - start_us));
+}
+
+/* Diagnostic (to be removed): udsSessionReceive, timed (latency.h). */
+static void session_receive(const uint8_t *payload, size_t size)
+{
+    const int32_t acked = s_session->sendAcked, received = s_session->recvNext;
+    udsSessionReceive(s_session, s_now, payload, size);
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    lat_add(LAT_RING, s_lat.frame_taken_us - s_lat.frame_came_us);
+    lat_add(LAT_RECEIVE, now - s_lat.frame_taken_us);
+    int32_t from = acked;
+    if (s_session->sendAcked - from > LAT_UNITS) from = s_session->sendAcked - LAT_UNITS;
+    for (int32_t i = from; i - s_session->sendAcked < 0; ++i) {
+        const unsigned slot = (unsigned)i % LAT_UNITS;
+        if (s_lat.flushed_index[slot] != i) continue;
+        lat_add(LAT_ACK, now - s_lat.flushed_us[slot]);
+        s_lat.flushed_index[slot] = INT32_MIN;
+    }
+    from = received;
+    if (s_session->recvNext - from > LAT_UNITS) from = s_session->recvNext - LAT_UNITS;
+    for (int32_t i = from; i - s_session->recvNext < 0; ++i) {
+        s_lat.came_index[(unsigned)i % LAT_UNITS] = i;
+        s_lat.came_us[(unsigned)i % LAT_UNITS] = now;
+    }
 }
 
 static void room_pia(void *context, const uint8_t *payload, size_t size)
 {
     (void)context;
-    if (s_session_active) udsSessionReceive(s_session, s_now, payload, size);
+    if (s_session_active) session_receive(payload, size); /* diagnostic (to be removed): timed */
 }
 
 static void room_joined(void *context, const struct UDSRoomHost *host)
@@ -540,10 +654,12 @@ static void room_joined(void *context, const struct UDSRoomHost *host)
     config.profileRole = 0x06;
     config.gameRoleFlags[0] = 0x01;
     config.gameRoleFlags[1] = 0x01;
+    config.unitResendMs = VC_UNIT_RESEND_MS; /* a board host's own is set by cable_begin */
     udsSessionInit(s_session, &config, session_send, NULL);
     udsSessionStart(s_session, s_now);
     s_session_active = true;
     logf_host("joined: node %u", (unsigned)host->nodeId);
+    cable_begin(host->mac); /* GB-Link merge */
 }
 
 static void room_receive(const uint8_t *datagram, size_t size)
@@ -586,11 +702,16 @@ static void joiner_poll(void)
 
 /* The cartridge side: the permanent slave's unit port is the session ------------------------------------------------------ */
 
-static bool port_ready(void *context)
+static bool session_ready(void *context)
 {
     (void)context;
     return s_session_active && s_session->state == UDS_STATE_JOINED &&
            (!s_hosting.on || udsSessionReadyToStart(s_session)); /* GB-Link merge: a host's Start waits for the system ack */
+}
+
+static bool port_ready(void *context)
+{
+    return session_ready(context) && !s_board_partner; /* GB-Link merge: with another board the cable has the session */
 }
 
 static bool port_queue(void *context, uint8_t byte)
@@ -602,13 +723,24 @@ static bool port_queue(void *context, uint8_t byte)
 static void port_flush(void *context)
 {
     (void)context;
+    const int32_t from = s_session->sendFlushed;                 /* diagnostic (to be removed) */
+    const uint32_t start_us = (uint32_t)esp_timer_get_time(); /* ... */
     udsSessionFlush(s_session, s_now);
+    for (int32_t i = from; i - s_session->sendFlushed < 0 && i - from < LAT_UNITS; ++i) { /* ... */
+        s_lat.flushed_index[(unsigned)i % LAT_UNITS] = i;
+        s_lat.flushed_us[(unsigned)i % LAT_UNITS] = start_us;
+    }
 }
 
 static bool port_pop(void *context, uint8_t *byte)
 {
     (void)context;
-    return udsSessionPopUnit(s_session, byte);
+    const int32_t index = s_session->recvNext - (int32_t)s_session->recvCount; /* diagnostic (to be removed) */
+    if (!udsSessionPopUnit(s_session, byte)) return false;
+    if (s_lat.block && s_lat.came_index[(unsigned)index % LAT_UNITS] == index) { /* ... */
+        lat_add(LAT_WAIT, (uint32_t)esp_timer_get_time() - s_lat.came_us[(unsigned)index % LAT_UNITS]);
+    }
+    return true;
 }
 
 static bool port_peek(void *context, uint8_t *byte)
@@ -691,9 +823,22 @@ static void pico_exchanged(uint8_t reply)
         s_pico.round_trip_avg_us = s_pico.round_trip_avg_us ? (s_pico.round_trip_avg_us * 7 + round_trip_us) / 8 : round_trip_us;
     }
     s_pico.awaiting = false;
-    udsClockExchanged(&s_clock, s_now, reply);
+    const int64_t now_us = esp_timer_get_time();
+    uint32_t battle_gap_us;
+    if (s_pico_at == PICO_AT_PORT) { /* GB-Link merge: the battle clock (uds_battle.h) */
+        const bool was = s_battle.on;
+        udsBattleExchanged(&s_battle, &s_clock, s_now, now_us, reply);
+        if (s_battle.on != was) logf_host(s_battle.on ? "battle: the blocks are over; the clock keeps to the cartridge's frames"
+                                                       : "battle: over (wire phase %d)", s_wire.phase);
+    } else {
+        udsClockExchanged(&s_clock, s_now, reply);
+    }
     ++s_exchanges;
-    s_pico.next_us = esp_timer_get_time() + gap_us(s_pico.gap);
+    if (s_pico_at == PICO_AT_PORT && udsBattleGapUs(&s_battle, &s_clock, now_us, &battle_gap_us)) {
+        s_pico.next_us = now_us + battle_gap_us; /* GB-Link merge */
+    } else {
+        s_pico.next_us = esp_timer_get_time() + gap_us(s_pico.gap);
+    }
 }
 
 static void pico_frame(uint8_t channel, const uint8_t *payload, size_t length)
@@ -827,15 +972,29 @@ static struct {
     uint8_t power;          /* enum linkport_power, last read */
 } s_port;
 
+/* GB-Link merge (diagnosis, to be removed): the board cable's clock, each time it was due, and what held it. */
+static struct {
+    uint32_t power, busy, calls, not_ready, unsent;
+} s_cable_held;
+
 static const char *power_text(enum linkport_power power)
 {
     switch (power) {
     case LINKPORT_POWER_OFF: return "nothing there (or the console is off)";
-    case LINKPORT_POWER_GBA: return "a GBA game (3.3 V): not clocking";
+    case LINKPORT_POWER_GBA: return "a Game Boy at 3.3 V (an FPGA console in Game Boy mode, or a GBA game)"; /* GB-Link merge */
     case LINKPORT_POWER_GB: return "a Game Boy (5 V)";
     case LINKPORT_POWER_UNKNOWN:
     default: return "no sense pin: taken as a Game Boy";
     }
+}
+
+/* GB-Link merge: a console is on the port and switched on. A Game Boy game normally puts 5 V on it, but an FPGA console in Game Boy
+ * mode keeps its link port at 3.3 V, and so does a GBA game. The board is in this mode because a client chose it or 5 V was there at
+ * power-up, so 3.3 V is taken as a Game Boy too: a GBA game neither offers itself nor answers the board's offers, and gets no more
+ * than those. */
+static bool port_powered(enum linkport_power power)
+{
+    return power != LINKPORT_POWER_OFF;
 }
 
 /* Reads the port's VCC now and then. True while a Game Boy (or, with no sense pin, presumably one) is on the port. */
@@ -850,7 +1009,7 @@ static bool port_watch_power(int64_t now_us)
             logf_host("port: %s (%lu mV)", power_text(power), (unsigned long)mv);
         }
     }
-    const bool present = s_port.power == LINKPORT_POWER_GB || s_port.power == LINKPORT_POWER_UNKNOWN;
+    const bool present = port_powered((enum linkport_power)s_port.power); /* GB-Link merge */
     if (present) {
         s_port.power_lost_us = 0;
     } else if (!s_port.power_lost_us) {
@@ -886,6 +1045,14 @@ static bool port_watch_power(int64_t now_us)
 /* After a session, a cartridge still waiting for a partner answers its sync or a byte in the D range; one that answers neither for
  * this long has left the Cable Club, and the wrapper starts over: the radio off until the cartridge is at a receptionist again. */
 #define CART_FIRST_LEFT_MS 2000
+/* GB-Link merge: the cartridge's role is decided at its receptionist, before anything else (cart_first_role). Player 1 (it clocks the
+ * link) when a 3DS's room is on the air, which the board will join, as a 3DS that joins has its game be player 1; player 2 otherwise
+ * (the board clocks it), the board hosting or joining another board, as a hosting 3DS's game is. A battle needs one of each (the
+ * random numbers and the speed ties go by it). Two boards keep both cartridges player 2: one that is player 1 does not wait inside a
+ * block, and neither sends its block before it has the other's, as only a 3DS's Virtual Console does (board_cable.h). The cartridge's
+ * first offers go unanswered while the radio looks, for at most this long: Gen 1's receptionist gives up after 90 frames (pokered
+ * cable_club_npc.asm, wLinkTimeoutCounter). */
+#define CART_FIRST_ROLE_MS 900
 
 static struct {
     bool on;          /* this wrapper waits for the cartridge (on its own, on the link port) */
@@ -901,11 +1068,23 @@ static struct {
     bool linked;      /* a session has carried its link (cart_first_replay) */
     uint32_t seen_ms; /* when it was last seen at a receptionist (its sync, a byte in the D range) or linked */
     bool left;        /* it left the Cable Club after its sync: the wrapper starts over (watch_standalone_port) */
+    uint8_t player;   /* GB-Link merge: 0 until decided (cart_first_role), then 1 (the cartridge clocks the link) or 2 (the board does) */
+    uint32_t offer_ms; /* GB-Link merge: when its first offer was heard */
+    uint8_t p1_answer; /* GB-Link merge: what the link port answers a player 1 cartridge with (cart_first_player1) */
 } s_cf;
 
 static uint8_t cart_first_gen_of(uint8_t answer)
 {
     return answer == 0x60 ? 1 : 2;
+}
+
+/* GB-Link merge: the cartridge chose a trade. Gen 1 pressed A on the Trade Center (its link menu's byte: D0, the item, 04 for A, pokered
+   LinkMenu), Gen 2 talked to the Trade Center's or the Time Capsule's receptionist (D0 plus the room, pokecrystal Link_EnsureSync; the
+   Colosseum's is D2). */
+static bool cart_first_trade(void)
+{
+    if (s_cf.gen == 1) return s_cf.menu == 0xD4;
+    return s_cf.menu == 0xD0 || s_cf.menu == 0xD1;
 }
 
 /* Which beacons a wrapper waiting for its cartridge joins: none before the generation is known, then that generation's, or after
@@ -917,13 +1096,25 @@ static bool cart_first_accept(void *context, const struct UDSRoomHost *host)
     const int gen = vc_generation(host->commId);
     if (!gen || !s_cf.gen) return false;
     if (gen != s_cf.gen && s_now - s_cf.gen_ms < CART_FIRST_OTHER_GEN_MS) return false;
-    if (s_cf.gen == 1) return true;
+    const bool board = board_address(host->mac);
+    if (board) {
+        /* Another board's room (board_cable.h). Its cartridge was answered before the room opened, a Gen 2 one with 61 (the Trade
+           Center, the Colosseum), so a Gen 1 cartridge stays out. When both boards host, the one with the lower address closes its
+           room and joins the other's; a 3DS's room is joined whatever. Both cartridges are player 2 (CART_FIRST_ROLE_MS). */
+        if (gen == 2 && s_cf.gen == 1) return false;
+        if (s_hosting.on && memcmp(s_mac, host->mac, 6) > 0) return false;
+        if (s_cf.player == 1) return false;
+    }
+    /* A 3DS that hosts has its game be player 2: so is a cartridge that came to its receptionist before the room was there, and two
+       players 2 battle out of step. Such a cartridge joins the 3DS for a trade; for a battle the board hosts, and the 3DS joins. */
+    const bool allowed = board || s_cf.player != 2 || cart_first_trade();
+    if (s_cf.gen == 1) return allowed;
     if (!s_cf.answer) {
         s_cf.answer = gen == 1 ? 0x60 : 0x61;
         logf_host("cartridge: a Gen %d room; its sync is answered %02X (%s)", gen, s_cf.answer,
                   gen == 1 ? "the Time Capsule" : "the Trade Center, the Colosseum");
     }
-    return gen == cart_first_gen_of(s_cf.answer) && s_cf.menu;
+    return gen == cart_first_gen_of(s_cf.answer) && s_cf.menu && allowed;
 }
 
 static void cart_first_radio(void)
@@ -936,7 +1127,7 @@ static void cart_first_radio(void)
     }
     s_cf.radio = true;
     s_air.last_hop_ms = s_now;
-    logf_host("cartridge: its receptionist was answered; the radio is on");
+    logf_host("cartridge: at a receptionist; the radio is on");
 }
 
 static uint8_t cart_first_sync_byte(void)
@@ -1026,24 +1217,180 @@ static void cart_first_menu(void)
 {
     s_cf.replayed = false;
     if (!s_cf.menu) return;
+    logf_host("menu: before: phase %d, sync part %d done %d, debt %u, units %u out %u in", s_wire.phase, s_wire.syncPart, /* diagnostic */
+              s_wire.syncDone, s_wire.readDebt, s_wire.sentUnits, s_wire.recvUnits);                              /* (to be removed) */
     udsWireExchanged(&s_wire, s_now, s_cf.menu);
     logf_host("cartridge: its choice %02X goes to the 3DS", s_cf.menu);
+    logf_host("menu: after: phase %d, debt %u, units %u out %u in", s_wire.phase, s_wire.readDebt, s_wire.sentUnits, /* diagnostic */
+              s_wire.recvUnits);                                                                                     /* (to be removed) */
+}
+
+/* GB-Link merge: the cartridge's role (CART_FIRST_ROLE_MS). Its offers are heard but not answered (the line stays high, as with nobody
+   there) from the first one on, with the radio started by it, until a 3DS's room is heard or the time is up. */
+static void cart_first_role(uint8_t offer, bool taken)
+{
+    linkport_answer(0xFF);
+    if (taken && offer == 0x01 && !s_cf.offer_ms) {
+        s_cf.offer_ms = s_now ? s_now : 1;
+        s_role_scan = true;
+        cart_first_radio();
+        logf_host("cartridge: its offers wait while the radio looks for a 3DS's room");
+    }
+    if (!s_cf.offer_ms) return;
+    if (ds_room_heard()) {
+        s_cf.player = 1;
+        logf_host("cartridge: a 3DS's room is on the air; the cartridge will be player 1 and clock the link");
+    } else if (s_now - s_cf.offer_ms >= CART_FIRST_ROLE_MS) {
+        s_cf.player = 2;
+        logf_host("cartridge: no 3DS's room on the air; the cartridge will be player 2, clocked by the board");
+    }
+    if (s_cf.player) s_role_scan = false;
+}
+
+/* GB-Link merge: a byte of a player 1 cartridge that waits for its partner: the handshake's zero bytes, its sync, its menu or its room. A
+   01 is an offer: it is at a receptionist again, and is answered 02 again. */
+static void cart_first_p1_heard(uint8_t in)
+{
+    if (in == 0x01) {
+        if (s_cf.gen) logf_host("cartridge: at a receptionist again; waiting for its sync");
+        s_cf.answered = false;
+        s_cf.gen = 0;
+        s_cf.sync = 0;
+        s_cf.menu = 0;
+        s_cf.answer = 0;
+        return;
+    }
+    if (s_cf.gen) {
+        if ((in & 0xF0) == 0xD0) s_cf.menu = in;
+        if ((in & 0xF0) == 0xD0 || (in & 0xF0) == 0x60) s_cf.seen_ms = s_now;
+        return;
+    }
+    if (in != 0x60 && in != 0x61) return;
+    const bool again = in == s_cf.sync && s_now - s_cf.sync_ms < CART_FIRST_SYNC_AGAIN_MS;
+    s_cf.sync = in;
+    s_cf.sync_ms = s_now;
+    if (!again) return;
+    s_cf.gen = in == 0x61 ? 2 : 1;
+    s_cf.gen_ms = s_now;
+    s_cf.seen_ms = s_now;
+    if (s_cf.gen == 1) s_cf.answer = 0x60;
+    udsWireSetGeneration(&s_wire, s_cf.gen);
+    logf_host("cartridge: Gen %u (its sync %02X); looking for a 3DS's room", s_cf.gen, in);
+}
+
+/* GB-Link merge: a player 1 cartridge before the session: it clocks, and the link port answers every byte with one byte, 02 to its offer
+   (which makes it the master: pret home/serial.asm, Serial), then FE until its sync is answered as cart_first_clock answers it, then
+   that answer, which its menu loops go on reading. */
+static void cart_first_player1(uint8_t in, bool taken)
+{
+    /* A byte taken now was answered with what was set on an earlier pass (linkport_answer drops the bytes from before a change). */
+    if (taken && !s_cf.answered && s_cf.p1_answer == 0x02) {
+        s_cf.answered = true;
+        logf_host("cartridge: its offer was answered 02; it is player 1");
+    } else if (taken && s_cf.answered) {
+        cart_first_p1_heard(in);
+    }
+    s_cf.p1_answer = !s_cf.answered ? 0x02 : s_cf.answer ? s_cf.answer : UDS_WIRE_NO_DATA;
+    linkport_answer(s_cf.p1_answer);
+    if (!s_cf.gen) return;
+    if (s_now - s_cf.seen_ms >= CART_FIRST_LEFT_MS && !s_cf.left) {
+        s_cf.left = true;
+        logf_host("cartridge: it has left the Cable Club; waiting for it at a receptionist again, the radio off");
+    }
+    if (!s_cf.answer && s_now - s_cf.gen_ms >= CART_FIRST_ROOM_WAIT_MS) {
+        s_cf.answer = 0x61;
+        logf_host("cartridge: no room yet; its sync is answered 61 (the Trade Center, the Colosseum), only Gen 2 rooms now");
+    }
+}
+
+/* GB-Link merge: the session is up and the cartridge is player 1: the player-1 task takes the wire, and the link port answers the
+   cartridge from it (player1.h). */
+static void player1_begin(void)
+{
+    linkport_answer(-1);
+    player1_set_ready(true);
+    player1_start(&s_wire, cart_first_sync_byte(), s_start_ms);
+    s_cf.linked = true;
+    logf_host("cartridge: the session is up; the player-1 task runs the wire");
+}
+
+/* GB-Link merge: while the player-1 task has the wire: the session's units to it and from it, its trace to the log, and the end of the
+   link (the cartridge at a receptionist again, or the session gone and the cartridge quiet). */
+static void player1_poll(void)
+{
+    player1_set_ready(port_ready(NULL));
+    if (s_session_active) {
+        uint8_t unit;
+        while (udsSessionPeekUnit(s_session, &unit) && player1_put(unit)) udsSessionPopUnit(s_session, &unit);
+        bool queued = false;
+        while (player1_peek(&unit) && udsSessionQueueUnit(s_session, unit)) {
+            player1_drop();
+            queued = true;
+        }
+        if (queued) udsSessionFlush(s_session, s_now);
+    }
+    char line[160];
+    while (player1_trace(line, sizeof(line))) logf_host("%s", line);
+    if (s_cf.left) return;
+    if (player1_restarted()) {
+        s_cf.left = true;
+        logf_host("cartridge: at a receptionist again; starting over");
+    } else if (!s_session_active && player1_quiet_ms() >= CART_FIRST_LEFT_MS) {
+        s_cf.left = true;
+        logf_host("cartridge: the session is over and the cartridge quiet; starting over");
+    }
+}
+
+/* GB-Link merge: the session's other end is another board: the board cable takes the session's game stream. */
+static void cable_begin(const uint8_t *mac)
+{
+    s_board_partner = s_cf.on && board_address(mac);
+    if (!s_board_partner) return;
+    s_lat.block = false; /* diagnostic (to be removed): a block the last cable was in when it ended */
+    s_session->config.unitResendMs = BOARD_CABLE_RESEND_MS;
+    boardCableInit(&s_cable, &(struct UDSUnitPort){
+                                 .context = NULL,
+                                 .ready = session_ready,
+                                 .queue = port_queue,
+                                 .flush = port_flush,
+                                 .pop = port_pop,
+                                 .peek = port_peek,
+                                 .waiting = port_waiting,
+                                 .trace = port_trace,
+                             },
+                   esp_random());
+    logf_host("the other end is a board (%02x:%02x:%02x:%02x:%02x:%02x): the board cable; the cartridge's last D byte %02X", mac[0],
+              mac[1], mac[2], mac[3], mac[4], mac[5], s_cf.menu);
+}
+
+/* GB-Link merge: the cable is over, the other board gone or the cartridge back at a receptionist. The wrapper starts over
+   (watch_standalone_port), as when a cartridge leaves the Cable Club, and the cartridge is answered at its receptionist as at first. */
+static void cable_end(const char *why)
+{
+    logf_host("cable: %s; starting over", why);
+    s_board_partner = false;
+    s_cf.left = true;
 }
 
 /* GB-Link merge: the board's own room. A cartridge that has waited CART_FIRST_ROOM_WAIT_MS at its receptionist with no room of its
    generation gets one: the board hosts a Virtual Console room on channel 6 under its own name, as a retail 3DS hosts (uds_host.h),
-   and a 3DS joins it with Join in the Virtual Console's link menu. A Gen 1 cartridge's room is Red's, a Gen 2 cartridge's Gold's
-   (English; Blue and Silver share their comm ids). Until a 3DS joins, a room of the cartridge's generation on channel 6 is still
-   joined instead. The Pia session is the joiner's turned around (uds-session.h, host), and the cartridge's side is the same but for
-   the first unit: a host's is EF, its Start, and it goes once the 3DS has acked the host's system data (port_ready). */
+   and a 3DS joins it with Join in the Virtual Console's link menu, or another board does (board_cable.h). A Gen 1 cartridge's room
+   is Red's (English). A Gen 2 game chooses its room at the receptionist, and a Gen 2 Virtual Console host announces the Trade Center
+   and the Colosseum under ids of their own, whatever the title (Crystal: 00172610 and 00172710); a 3DS lists only the rooms of the
+   receptionist it talked to, so the board's room is the cartridge's (its room byte). Until a 3DS joins, a room of the
+   cartridge's generation on channel 6 is still joined instead (another board's only by the rules in cart_first_accept). The Pia
+   session is the joiner's turned around (uds-session.h, host), and the cartridge's side is the same but for the first unit: a
+   host's is EF, its Start, and it goes once the 3DS has acked the host's system data (port_ready). */
 #define HOST_CHANNEL 6
 #define HOST_COMM_GEN1 0x00171010u /* Red, English */
-#define HOST_COMM_GEN2 0x00172610u /* Gold, English */
+#define HOST_COMM_GEN2 0x00172610u           /* the Trade Center (and the Time Capsule's) */
+#define HOST_COMM_GEN2_COLOSSEUM 0x00172710u
+#define GEN2_COLOSSEUM 0xD2 /* the room byte (cart_first_trade) */
 #define HOST_FIRST_UNIT 0xEF
 
-static void hosting_transmit(const uint8_t *frame, size_t size, uint8_t rate)
+static void hosting_transmit(const uint8_t *frame, size_t size)
 {
-    air_transmit(frame, size, rate);
+    air_transmit(frame, size);
 }
 
 static void hosting_beacon(const uint8_t *frame, size_t size)
@@ -1069,11 +1416,13 @@ static void hosting_joined(void)
     memcpy(config.name, s_name, sizeof(config.name));
     config.profileRole = 0x01;
     config.unitValue = esp_random() | 1;
+    config.unitResendMs = VC_UNIT_RESEND_MS; /* a board joiner's own is set by cable_begin */
     udsSessionInit(s_session, &config, session_send, NULL);
     udsSessionStart(s_session, s_now);
     s_session_active = true;
     s_hosting.leave_ms = 0;
     s_hosting.leave_resent = false;
+    cable_begin(uds_host_joiner_mac());
 }
 
 static void hosting_left(void)
@@ -1084,7 +1433,7 @@ static void hosting_left(void)
 static void hosting_pia(const uint8_t *payload, size_t size)
 {
     ++s_air.frames_received;
-    if (s_session_active) udsSessionReceive(s_session, s_now, payload, size);
+    if (s_session_active) session_receive(payload, size); /* diagnostic (to be removed): timed */
 }
 
 static void hosting_start(void)
@@ -1104,7 +1453,7 @@ static void hosting_start(void)
     radio_set_watch((const uint8_t[6]){0, 0, 0, 0, 0, 0});
     struct uds_host_network network = {
         .channel = HOST_CHANNEL,
-        .comm_id = gen == 1 ? HOST_COMM_GEN1 : HOST_COMM_GEN2,
+        .comm_id = gen == 1 ? HOST_COMM_GEN1 : s_cf.menu == GEN2_COLOSSEUM ? HOST_COMM_GEN2_COLOSSEUM : HOST_COMM_GEN2,
         .passphrase = kPassphrase,
         .passphrase_length = sizeof(kPassphrase),
         .slot_key = s_air.slot_key,
@@ -1115,7 +1464,8 @@ static void hosting_start(void)
     if (!uds_host_running()) return;
     s_hosting.on = true;
     udsCableSetFirstUnit(&s_wire.cable, HOST_FIRST_UNIT);
-    logf_host("cartridge: no room found; the board hosts a Gen %u room", gen);
+    logf_host("cartridge: no room found; the board hosts a Gen %u room%s", gen,
+              gen == 1 ? "" : s_cf.menu == GEN2_COLOSSEUM ? " (the Colosseum)" : " (the Trade Center)");
 }
 
 static void hosting_stop(void)
@@ -1133,6 +1483,7 @@ static bool hosting_poll(void)
 {
     if (!s_hosting.on) {
         if (!s_cf.on || !s_cf.radio || s_cf.linked || !s_cf.gen || !s_cf.answer || (s_cf.gen == 2 && !s_cf.menu)) return false;
+        if (s_cf.player == 1) return false; /* GB-Link merge: player 1 only joins a 3DS (CART_FIRST_ROLE_MS) */
         if (s_room.state != UDS_ROOM_SCAN || s_session_active || s_now - s_cf.gen_ms < CART_FIRST_ROOM_WAIT_MS) return false;
         hosting_start();
         return s_hosting.on;
@@ -1162,12 +1513,136 @@ static bool hosting_poll(void)
     return true;
 }
 
+/* GB-Link merge: the board cable's clock (board_cable.h). In the Trade Center the cartridge is player 2 and clocks a byte of its own
+   only as it leaves its trade menu, the cable going on (boardCableOwnClock), or the room; there or at a receptionist again the wrapper
+   starts over. */
+/* Diagnostic (to be removed): the counts that a block's figures are taken from. */
+static void lat_counts(struct lat_block *at, int64_t now_us)
+{
+    at->exchanges = s_cable.exchanges;
+    at->not_ready = s_cable_held.not_ready;
+    at->frames_out = s_session->framesSent;
+    at->frames_in = s_session->framesReceived;
+    at->units_out = (uint32_t)s_session->sendNext;
+    at->units_in = (uint32_t)s_session->recvNext;
+    at->air_frames = s_lat.air_frames;
+    at->air_bytes = s_lat.air_bytes;
+    at->us = now_us;
+}
+
+/* Diagnostic (to be removed): a block begins once the cartridge stores the other's bytes, and ends with its no-data byte. */
+static void lat_block_edge(int64_t now_us)
+{
+    const bool block = s_cable.block && s_cable.heard;
+    if (block && !s_lat.block) {
+        memset(&g_lat, 0, sizeof(g_lat));
+        lat_counts(&s_lat.start, now_us);
+        s_lat.block = true;
+    } else if (!block && s_lat.block) {
+        s_lat.block = false;
+        s_lat.ended_us = now_us;
+        if (s_lat.kept == LAT_BLOCKS) {
+            ++s_lat.lost;
+            return;
+        }
+        struct lat_block *done = &s_lat.done[s_lat.kept++];
+        lat_counts(done, now_us);
+        done->stats = g_lat;
+        done->exchanges -= s_lat.start.exchanges;
+        done->not_ready -= s_lat.start.not_ready;
+        done->frames_out -= s_lat.start.frames_out;
+        done->frames_in -= s_lat.start.frames_in;
+        done->units_out -= s_lat.start.units_out;
+        done->units_in -= s_lat.start.units_in;
+        done->air_frames -= s_lat.start.air_frames;
+        done->air_bytes -= s_lat.start.air_bytes;
+        done->us -= s_lat.start.us;
+    }
+}
+
+/* Diagnostic (to be removed): the blocks' figures, once no block has gone for a while. */
+static void lat_log(int64_t now_us)
+{
+    if (!s_lat.kept || s_lat.block || now_us - s_lat.ended_us < LAT_LOG_AFTER_US) return;
+    for (unsigned i = 0; i < s_lat.kept; ++i) {
+        const struct lat_block *b = &s_lat.done[i];
+        const uint32_t ms = (uint32_t)(b->us / 1000);
+        logf_host("latency, a block: %lu exchanges in %lu ms (%lu a second); the clock not ready %lu times; session frames %lu out, %lu in; "
+                  "units %lu out, %lu in; data frames on the air %lu out, %lu bytes each on average",
+                  (unsigned long)b->exchanges, (unsigned long)ms, (unsigned long)(ms ? b->exchanges * 1000 / ms : 0),
+                  (unsigned long)b->not_ready, (unsigned long)b->frames_out, (unsigned long)b->frames_in, (unsigned long)b->units_out,
+                  (unsigned long)b->units_in, (unsigned long)b->air_frames,
+                  (unsigned long)(b->air_frames ? b->air_bytes / b->air_frames : 0));
+        for (unsigned step = 0; step < LAT_STEPS; ++step) {
+            if (!b->stats.step[step].n) continue;
+            char line[200];
+            lat_format((enum lat_step)step, &b->stats.step[step], line, sizeof(line));
+            logf_host("latency   %s", line);
+        }
+    }
+    if (s_lat.lost) logf_host("latency: %u more blocks not kept", s_lat.lost);
+    logf_host("latency: buckets below 0.125, 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128 ms, and longer");
+    s_lat.kept = s_lat.lost = 0;
+}
+
+static void cable_clock(void)
+{
+    uint8_t offer;
+    if (linkport_answer_taken(&offer) && !boardCableOwnClock(&s_cable, offer)) {
+        cable_end(offer ? "the cartridge is at a receptionist again" : "the cartridge has left the room");
+        return;
+    }
+    uint8_t byte;
+    ++s_cable_held.calls; /* diagnosis, to be removed */
+    if (!boardCablePrepare(&s_cable, &byte, esp_timer_get_time())) {
+        ++s_cable_held.not_ready;
+        if (s_cable.unsent) ++s_cable_held.unsent;
+        return;
+    }
+    const int64_t start_us = esp_timer_get_time(); /* diagnostic (to be removed) */
+    const uint8_t reply = linkport_exchange(byte);
+    const int64_t now_us = esp_timer_get_time();
+    lat_add(LAT_EXCHANGE, (uint32_t)(now_us - start_us)); /* diagnostic (to be removed) */
+    if (s_lat.block) lat_add(LAT_STEP, (uint32_t)(start_us - s_lat.last_exchange_us));
+    s_lat.last_exchange_us = start_us;
+    boardCableExchanged(&s_cable, reply, now_us);
+    lat_block_edge(now_us);
+    ++s_exchanges;
+    s_cf.linked = true;
+    s_pico.next_us = now_us + boardCableGapUs(&s_cable, now_us);
+}
+
 static void port_poll(void)
 {
     const int64_t now_us = esp_timer_get_time();
-    if (!port_watch_power(now_us)) return;
-    const bool cart_first = s_cf.on && s_wire.phase == UDS_WIRE_DOWN && !port_ready(NULL); /* GB-Link merge */
-    if (s_cf.on) linkport_answer(cart_first ? 0x01 : -1); /* GB-Link merge: while it waits, the cartridge's own offers are answered */
+    if (!port_watch_power(now_us)) {
+        if (s_board_partner) ++s_cable_held.power; /* GB-Link merge (diagnosis, to be removed) */
+        return;
+    }
+    if (player1_running()) { /* GB-Link merge: the cartridge clocks; the player-1 task answers it */
+        player1_poll();
+        return;
+    }
+    const bool cable = s_board_partner && boardCableRunning(&s_cable); /* GB-Link merge */
+    const bool cart_first = !cable && s_cf.on && s_wire.phase == UDS_WIRE_DOWN && !port_ready(NULL); /* GB-Link merge */
+    /* GB-Link merge: the cartridge's own clock, before its role is decided (while it waits) or as player 1 (until the session is up and
+       the wire wants its role: the player-1 task takes over then). The board never clocks it meanwhile. */
+    if (s_cf.on && !cable && (s_cf.player == 1 || (!s_cf.player && cart_first))) {
+        if (s_cf.player == 1 && s_cf.gen && s_wire.phase == UDS_WIRE_ROLE) {
+            player1_begin();
+            return;
+        }
+        uint8_t in;
+        const bool taken = linkport_answer_taken(&in);
+        if (!s_cf.player) {
+            cart_first_role(in, taken);
+        } else {
+            cart_first_player1(in, taken);
+        }
+        return;
+    }
+    /* GB-Link merge: while it waits, the cartridge's own offers are answered; with the cable an offer tells that it has left */
+    if (s_cf.on) linkport_answer(cart_first || cable ? 0x01 : -1);
     if (s_cf.linked && !cart_first) s_cf.seen_ms = s_now; /* GB-Link merge: with its partner (cart_first_clock) */
     if (s_cf.on && s_cf.gen && s_wire.phase == UDS_WIRE_ROLE) { /* GB-Link merge */
         cart_first_replay();
@@ -1177,16 +1652,23 @@ static void port_poll(void)
         if (s_wire.phase != UDS_WIRE_SYNC) s_cf.replayed = false;
         else if (s_wire.syncPart == UDS_WIRE_SYNC_DONE && s_wire.syncDone) cart_first_menu();
     }
-    if ((s_wire.phase == UDS_WIRE_DOWN && !cart_first) || now_us < s_pico.next_us) return;
+    if ((s_wire.phase == UDS_WIRE_DOWN && !cart_first && !cable) || now_us < s_pico.next_us) return; /* GB-Link merge: cable */
     if (linkport_clock_busy()) {
         if (!s_port.busy_since_us) {
             s_port.busy_since_us = now_us;
             ++s_port.busy;
         }
-        if (now_us - s_port.busy_since_us < PORT_BUSY_STUCK_US) return;
+        if (now_us - s_port.busy_since_us < PORT_BUSY_STUCK_US) {
+            if (cable) ++s_cable_held.busy; /* GB-Link merge (diagnosis, to be removed) */
+            return;
+        }
         ++s_port.stuck;
     }
     s_port.busy_since_us = 0;
+    if (cable) { /* GB-Link merge */
+        cable_clock();
+        return;
+    }
     if (cart_first) {
         cart_first_clock(); /* GB-Link merge */
         return;
@@ -1195,6 +1677,7 @@ static void port_poll(void)
     uint8_t byte;
     if (!udsClockPrepare(&s_clock, s_now, &byte)) return; /* the mail hold: look again on the next pass */
     s_pico.sent_us = esp_timer_get_time();
+    udsBattlePrepare(&s_battle, &s_clock, s_pico.sent_us, &byte); /* GB-Link merge */
     const uint8_t reply = linkport_exchange(byte);
     if (s_cf.replayed && (reply & 0xF0) == 0xD0) s_cf.menu = reply; /* GB-Link merge: still waiting, as it was (cart_first_menu) */
     pico_exchanged(reply);
@@ -1220,6 +1703,7 @@ static uint8_t stage(void)
     case UDS_STATE_CLOSED: return GBWRAP_CLOSED;
     case UDS_STATE_JOINED: break;
     }
+    if (s_board_partner) return boardCableRunning(&s_cable) ? GBWRAP_LINKED : GBWRAP_CABLE_DOWN; /* GB-Link merge */
     switch (s_wire.phase) {
     case UDS_WIRE_DOWN: return GBWRAP_CABLE_DOWN;
     case UDS_WIRE_ROLE: return GBWRAP_ROLES;
@@ -1292,6 +1776,8 @@ static void report_state(void)
 static bool service(void)
 {
     const int64_t start = esp_timer_get_time();
+    if (s_lat.last_pass_us) lat_add(LAT_PASS, (uint32_t)(start - s_lat.last_pass_us)); /* diagnostic (to be removed) */
+    s_lat.last_pass_us = start;
     s_now = now_ms();
     size_t length;
     uint8_t *item;
@@ -1299,7 +1785,10 @@ static bool service(void)
     bool more = false;
     while ((item = xRingbufferReceive(s_rx_ring, &length, 0)) != NULL) {
         const int64_t frame_start = esp_timer_get_time();
-        air_rx(item, length);
+        /* diagnostic (to be removed): each frame is behind the time the radio gave it (gbwrap_sink_rx) */
+        memcpy(&s_lat.frame_came_us, item, sizeof(s_lat.frame_came_us));
+        s_lat.frame_taken_us = (uint32_t)frame_start;
+        if (length > sizeof(uint32_t)) air_rx(item + sizeof(uint32_t), length - sizeof(uint32_t));
         vRingbufferReturnItem(s_rx_ring, item);
         const uint32_t frame_us = (uint32_t)(esp_timer_get_time() - frame_start);
         if (frame_us > s_timing.max_frame_us) s_timing.max_frame_us = frame_us;
@@ -1311,7 +1800,17 @@ static bool service(void)
     }
     air_poll();
     joiner_poll();
-    udsWirePoll(&s_wire, s_now);
+    if (s_board_partner) { /* GB-Link merge */
+        if (s_session_active) {
+            /* A Gen 2 cartridge answered 61 waits in its room check with its room byte (cart_first_clock keeps it); any other has none */
+            if (!s_cable.roomSet && (s_cf.gen != 2 || s_cf.answer != 0x61)) boardCableSetRoom(&s_cable, 0);
+            else if (!s_cable.roomSet && s_cf.menu) boardCableSetRoom(&s_cable, s_cf.menu);
+            boardCablePoll(&s_cable);
+        } else {
+            cable_end("the other board is gone");
+        }
+    }
+    if (!player1_running()) udsWirePoll(&s_wire, s_now); /* GB-Link merge: the player-1 task polls its own */
     if (s_front == FRONT_PICO) {
         if (s_pico_at == PICO_AT_PORT) {
             port_poll();
@@ -1320,6 +1819,8 @@ static bool service(void)
         }
     }
     report_state();
+    lat_log(esp_timer_get_time()); /* diagnostic (to be removed) */
+    if (s_session) udsSessionDiagPoll(s_session, s_now, sdiag_line); /* diagnostic (to be removed) */
     const uint32_t pass_us = (uint32_t)(esp_timer_get_time() - start);
     if (pass_us > s_timing.max_pass_us) s_timing.max_pass_us = pass_us;
     if (pass_us > SLOW_PASS_US) {
@@ -1345,7 +1846,53 @@ static bool service(void)
                       (int)s_wire.phase, s_wire.sentUnits, s_wire.recvUnits, s_wire.readDebt, s_wire.pending, s_wire.rxCount,
                       s_wire.blockIndex, (int)s_wire.blockStoring, s_wire.blockRemaining, s_wire.blockUnderruns, s_clock.exchanges,
                       s_clock.quiet, s_air.frames_sent, s_air.tx_failed);
+            { /* GB-Link merge (diagnosis, to be removed): the radio's data frames in these 5 s */
+                radio_tx_timing_t tx;
+                radio_take_tx_timing(&tx);
+                uds_stats_t radio;
+                radio_get_stats(&radio);
+                logf_host("radio: %lu data frames done (%lu reported sent), %lu us on average to done, %lu us at most; longest send "
+                          "call %lu us, %lu unmatched; %lu retries heard; %lu acks heard of %lu unicast frames sent in all",
+                          (unsigned long)tx.done, (unsigned long)tx.acked, (unsigned long)tx.average_us, (unsigned long)tx.max_us,
+                          (unsigned long)tx.call_max_us, (unsigned long)tx.unmatched, (unsigned long)tx.retries_heard,
+                          (unsigned long)radio.acks_rx, (unsigned long)radio.tx_unicast);
+                uint32_t rates[RADIO_RATE_CODES];
+                radio_take_rates(rates);
+                char heard[160];
+                int at = 0;
+                for (unsigned code = 0; code < RADIO_RATE_CODES && at >= 0 && at < (int)sizeof(heard); ++code) {
+                    if (rates[code]) at += snprintf(heard + at, sizeof(heard) - (size_t)at, " %u:%lu", code, (unsigned long)rates[code]);
+                }
+                if (at > 0) {
+                    logf_host("radio rates: data frames heard by rate code (802.11b 0-3: 1, 2, 5.5, 11 Mbit/s, long preamble; 5-7 short; "
+                              "802.11g 8-15):%s",
+                              heard);
+                }
+            }
             if (s_hosting.on) uds_host_note_counts();
+            if (s_board_partner) { /* GB-Link merge: the board cable */
+                boardCableTraceFlush(&s_cable);
+                logf_host("cable: state %d, %lu exchanges (%lu with nothing new, %lu skipped, %lu preamble bytes held, %lu lone bytes dropped), "
+                          "block %d, %u units waiting; after trades %lu runs worked out here, %lu over the air%s",
+                          (int)s_cable.state, (unsigned long)s_cable.exchanges, (unsigned long)s_cable.repeated,
+                          (unsigned long)s_cable.skipped, (unsigned long)s_cable.held, (unsigned long)s_cable.clock.lone, (int)s_cable.block,
+                          (unsigned)udsSessionUnitsWaiting(s_session), (unsigned long)s_cable.predicted, (unsigned long)s_cable.relayed,
+                          s_cable.refused ? "; trades refused" : "");
+                logf_host("cable clock: %lu times due, %lu not ready (%lu with a byte unsent); held %lu times with no Game Boy on the port, "
+                          "%lu with its clock line low; port %u, %u busy, %u stuck",
+                          (unsigned long)s_cable_held.calls, (unsigned long)s_cable_held.not_ready, (unsigned long)s_cable_held.unsent,
+                          (unsigned long)s_cable_held.power, (unsigned long)s_cable_held.busy, (unsigned)s_port.power, s_port.busy,
+                          s_port.stuck);
+            }
+            if (player1_running()) {
+                struct player1_counts counts;
+                player1_counts(&counts);
+                logf_host("player 1: %lu exchanges, %lu answered FE late, %lu answered with a changed reply, %lu lost, %lu broken; "
+                          "edges %lu-%lu us apart in a byte, from %lu us between bytes",
+                          (unsigned long)counts.exchanges, (unsigned long)counts.late, (unsigned long)counts.mismatched,
+                          (unsigned long)counts.lost, (unsigned long)counts.broken, (unsigned long)counts.bit_min_us,
+                          (unsigned long)counts.bit_max_us, (unsigned long)counts.gap_min_us);
+            }
         }
     }
     return more;
@@ -1355,6 +1902,7 @@ static void stop_wrapper(void)
 {
     if (!s_active) return;
     if (s_front == FRONT_PICO && s_pico_at == PICO_AT_PORT) {
+        player1_stop(); /* GB-Link merge */
         linkport_release();
     } else if (s_front == FRONT_PICO && s_pico.running) {
         const uint8_t cancel[1] = {PICO_CMD_CANCEL};
@@ -1412,6 +1960,8 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     if (s_cf.on) s_room.accept = cart_first_accept; /* GB-Link merge */
     memset(s_session, 0, sizeof(*s_session));
     s_session_active = false;
+    s_board_partner = false; /* GB-Link merge */
+    s_role_scan = false;     /* GB-Link merge */
     s_leave_start_ms = 0;
     s_leave_resent = false;
     udsWireInit(&s_wire, &(struct UDSUnitPort){
@@ -1432,6 +1982,7 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     memset(&s_port, 0, sizeof(s_port));
     s_port.power = 0xFF; /* the first reading is logged */
     udsClockInit(&s_clock, &s_wire, true, UDS_CLOCK_MAIL_HOLD_AHEAD);
+    udsBattleInit(&s_battle); /* GB-Link merge */
     if (s_trace) udsClockSetTrace(&s_clock, clock_trace, NULL);
     s_exchanges = 0;
     memset(&s_timing, 0, sizeof(s_timing));
@@ -1499,10 +2050,10 @@ static void probe_port(void)
 {
     if (!linkport_enabled()) return;
     const enum linkport_power power = linkport_power(NULL);
-    if (power == LINKPORT_POWER_GB || power == LINKPORT_POWER_UNKNOWN) start_standalone();
+    if (port_powered(power)) start_standalone(); /* GB-Link merge */
 }
 
-/* On its own, on the link port: a console gone for a while (switched off, unplugged, or a GBA game now) stops the wrapper, and the
+/* On its own, on the link port: a console gone for a while (switched off or unplugged) stops the wrapper, and the
  * radio with it; probe_port starts it again when a Game Boy is back. */
 static void watch_standalone_port(void)
 {
@@ -1582,6 +2133,8 @@ void gbwrap_init(gbwrap_send_t send)
     s_queue = xQueueCreate(QUEUE_LENGTH, sizeof(struct request));
     s_rx_ring = xRingbufferCreate(RX_RING_BYTES, RINGBUF_TYPE_NOSPLIT);
     linkport_init(); /* does nothing without CONFIG_UDS_LINK_PORT */
+    player1_init();  /* GB-Link merge */
+    ccm_hw_install(); /* the frames' AES on the chip's hardware, once checked against uds-ccmp.c's own */
     if (xTaskCreate(gbwrap_task, "gbwrap", TASK_STACK, NULL, TASK_PRIORITY, NULL) != pdPASS) {
         ESP_LOGE("gbwrap", "no memory for the wrapper's task (%u byte stack): GB_START will go unanswered", (unsigned)TASK_STACK);
     }
@@ -1615,7 +2168,15 @@ void gbwrap_get_status(gbwrap_status_t *status)
 
 bool gbwrap_sink_rx(const uint8_t *payload, size_t length)
 {
-    if (xRingbufferSend(s_rx_ring, payload, length, 0) == pdTRUE) return true;
+    /* Diagnostic (to be removed): each frame goes in behind the time it came (service) */
+    void *item = NULL;
+    if (xRingbufferSendAcquire(s_rx_ring, &item, sizeof(uint32_t) + length, 0) == pdTRUE && item) {
+        const uint32_t now = (uint32_t)esp_timer_get_time();
+        memcpy(item, &now, sizeof(now));
+        memcpy((uint8_t *)item + sizeof(now), payload, length);
+        xRingbufferSendComplete(s_rx_ring, item);
+        return true;
+    }
     ++s_rx_dropped;
     return false;
 }

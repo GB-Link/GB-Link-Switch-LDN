@@ -71,7 +71,7 @@ enum gbwrap_stage {
     /* GB-Link merge: on its own on the link port the board waits for the cartridge before it looks for a room (gbwrap.c). */
     GBWRAP_WAITING,     /* no cartridge at a receptionist yet: the radio is off */
     GBWRAP_ANSWERED,    /* the cartridge's receptionist was answered; its generation comes with its first "Please wait" byte */
-    GBWRAP_HOSTING,     /* no room was found: the board hosts its own and waits for a 3DS to join it */
+    GBWRAP_HOSTING,     /* no room was found: the board hosts its own and waits for a 3DS or another board to join it */
 };
 
 typedef struct {

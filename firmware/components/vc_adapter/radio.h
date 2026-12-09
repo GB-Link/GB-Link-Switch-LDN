@@ -36,12 +36,28 @@ esp_err_t radio_init(uds_event_sink_t sink);
 esp_err_t radio_start(uint8_t channel, const uint8_t mac[6], bool decoy_hw_mac);
 esp_err_t radio_stop(void);
 esp_err_t radio_set_channel(uint8_t channel);
-/* rate500k: 0 = the default (1 Mbit/s), otherwise the rate in 500 kbit/s units (22 = 11 Mbit/s). */
-esp_err_t radio_tx(const uint8_t *mpdu, size_t length, uint8_t rate500k);
+/* Sends a frame as it is, at the one rate every frame goes at (radio.c: TX_RATE). */
+esp_err_t radio_tx(const uint8_t *mpdu, size_t length);
 /* Installs the periodic beacon template (an empty one clears it). */
 esp_err_t radio_set_beacon(const uint8_t *mpdu, size_t length);
 void radio_set_watch(const uint8_t mac[6]);
 void radio_get_stats(uds_stats_t *stats);
+
+/* Diagnostic (to be removed): data frames sent since the last call, from esp_wifi_80211_tx to the driver's tx-done report. */
+typedef struct {
+    uint32_t done;        /* reported done */
+    uint32_t acked;       /* of those, reported sent well (a unicast frame: acknowledged by the receiver) */
+    uint32_t average_us;  /* from esp_wifi_80211_tx to the report */
+    uint32_t max_us;
+    uint32_t call_max_us; /* the longest esp_wifi_80211_tx call itself */
+    uint32_t unmatched;   /* reports for no frame we timed */
+    uint32_t retries_heard; /* data frames captured with the retry bit set, from anyone */
+} radio_tx_timing_t;
+void radio_take_tx_timing(radio_tx_timing_t *timing);
+/* Diagnostic (to be removed): data frames heard since the last call by the radio's rate code (rx_ctrl.rate: 802.11b 0-3 long
+ * preamble, 5-7 short; 802.11g's L-SIG rate 8-15). */
+#define RADIO_RATE_CODES 32
+void radio_take_rates(uint32_t counts[RADIO_RATE_CODES]);
 void radio_note_usb_dropped(void);
 /* For the screen: started (by the host or the wrapper) and on which channel. */
 bool radio_running(void);

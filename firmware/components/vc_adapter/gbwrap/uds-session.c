@@ -17,6 +17,134 @@
 #define SYSTEM_DATA_MS 10000
 #define SYSTEM_RESEND_MS 250 // the host re-sends its system data until the joiner acks it (Azahar's hosting VC)
 
+// GB-Link merge: diagnostic (to be removed): the game stream through the first blocks, timed. Positions count from the session's
+// first unit. Events: u (the peer's units, new and in order), p (new, held past a gap), d (below what we have: a repeat), w (too far
+// past a gap to hold), f (in order, but our ring was full), a (a record ack), s (ours, first sent), r (ours, re-sent). A run within
+// 30 ms is one event (the peer's only while its ack stays the same). Printed a few lines a call once the link has been quiet a while,
+// or once the session is over.
+#define DIAG_EVENTS 1024
+#define DIAG_LOSSES 48
+#define DIAG_FROM 40
+#define DIAG_TO 1100
+#define DIAG_PRINT_FROM 700
+#define DIAG_QUIET_MS 2500
+#define DIAG_MERGE_MS 30
+#define DIAG_LINES_PER_CALL 2
+struct DiagEvent {
+	uint32_t ms;
+	int16_t at, ack, count;
+	char kind;
+};
+static struct DiagEvent s_diag[DIAG_EVENTS];
+static struct {
+	int16_t at;
+	uint8_t bits[8];
+} s_diagLoss[DIAG_LOSSES];
+static unsigned s_diagCount, s_diagLossCount, s_diagPrinted, s_diagLossPrinted, s_diagMissed;
+static uint32_t s_diagNowMs, s_diagLastMs;
+static bool s_diagHeader, s_diagDone;
+
+static int _diagPos(int32_t index) {
+	return (int) (int32_t) (index - UDS_FIRST_INDEX);
+}
+
+static void _diagReset(void) {
+	s_diagCount = s_diagLossCount = s_diagPrinted = s_diagLossPrinted = s_diagMissed = 0;
+	s_diagHeader = s_diagDone = false;
+}
+
+static void _diag(char kind, int32_t index, int32_t ack, unsigned count) {
+	const int at = _diagPos(index);
+	if (at < DIAG_FROM || at > DIAG_TO || s_diagDone) {
+		return;
+	}
+	s_diagLastMs = s_diagNowMs;
+	const bool ours = kind == 's' || kind == 'r';
+	if (s_diagCount) {
+		struct DiagEvent* last = &s_diag[s_diagCount - 1];
+		if (last->kind == kind && last->at + last->count == at && count &&
+		    s_diagNowMs - last->ms <= DIAG_MERGE_MS && (ours || last->ack == _diagPos(ack))) {
+			last->count += (int16_t) count;
+			return;
+		}
+	}
+	if (s_diagCount >= DIAG_EVENTS) {
+		++s_diagMissed;
+		return;
+	}
+	s_diag[s_diagCount] = (struct DiagEvent) {
+		.ms = s_diagNowMs, .at = (int16_t) at, .ack = (int16_t) _diagPos(ack), .count = (int16_t) count, .kind = kind
+	};
+	++s_diagCount;
+}
+
+static void _diagLossBits(int32_t index, const uint8_t* bits) {
+	static const uint8_t kNone[8] = { 0 };
+	const int at = _diagPos(index);
+	if (at < DIAG_FROM || at > DIAG_TO || s_diagDone || !memcmp(bits, kNone, 8) || s_diagLossCount >= DIAG_LOSSES) {
+		return;
+	}
+	if (s_diagLossCount && !memcmp(s_diagLoss[s_diagLossCount - 1].bits, bits, 8)) {
+		return;
+	}
+	s_diagLoss[s_diagLossCount].at = (int16_t) at;
+	memcpy(s_diagLoss[s_diagLossCount].bits, bits, 8);
+	++s_diagLossCount;
+}
+
+void udsSessionDiagPoll(const struct UDSSession* session, uint32_t nowMs, void (*line)(const char* text)) {
+	if (s_diagDone || !s_diagCount) {
+		return;
+	}
+	const bool over = session->state == UDS_STATE_CLOSED;
+	if (!over && (nowMs - s_diagLastMs < DIAG_QUIET_MS || _diagPos(session->recvNext) < DIAG_PRINT_FROM)) {
+		return;
+	}
+	char text[200];
+	if (!s_diagHeader) {
+		s_diagHeader = true;
+		snprintf(text, sizeof(text), "sdiag: %u events (%u not kept), %u loss-bit sets; times from %lu ms; kind at+count^ack@ms",
+		         s_diagCount, s_diagMissed, s_diagLossCount, (unsigned long) s_diag[0].ms);
+		line(text);
+		return;
+	}
+	for (unsigned lines = 0; lines < DIAG_LINES_PER_CALL; ++lines) {
+		size_t pos = (size_t) snprintf(text, sizeof(text), "sdiag:");
+		while (s_diagPrinted < s_diagCount) {
+			const struct DiagEvent* e = &s_diag[s_diagPrinted];
+			char event[40];
+			const int n = snprintf(event, sizeof(event), " %c%d+%d^%d@%ld", e->kind, e->at, e->count, e->ack,
+			                       (long) (int32_t) (e->ms - s_diag[0].ms));
+			if (pos + (size_t) n >= sizeof(text) - 1) {
+				break;
+			}
+			memcpy(text + pos, event, (size_t) n + 1);
+			pos += (size_t) n;
+			++s_diagPrinted;
+		}
+		while (s_diagPrinted == s_diagCount && s_diagLossPrinted < s_diagLossCount) {
+			const uint8_t* b = s_diagLoss[s_diagLossPrinted].bits;
+			char event[40];
+			const int n = snprintf(event, sizeof(event), " L%d:%02X%02X%02X%02X%02X%02X%02X%02X", s_diagLoss[s_diagLossPrinted].at,
+			                       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+			if (pos + (size_t) n >= sizeof(text) - 1) {
+				break;
+			}
+			memcpy(text + pos, event, (size_t) n + 1);
+			pos += (size_t) n;
+			++s_diagLossPrinted;
+		}
+		if (pos > 6) {
+			line(text);
+		}
+		if (s_diagPrinted == s_diagCount && s_diagLossPrinted == s_diagLossCount) {
+			s_diagDone = true;
+			line("sdiag: end");
+			return;
+		}
+	}
+}
+
 enum {
 	SLOT_STATION_INFO,
 	SLOT_PROFILE,
@@ -357,7 +485,9 @@ static void _onUnit(struct UDSSession* session, const uint8_t* payload) {
 	if ((int32_t) (ack - session->sendAcked) > 0 && (int32_t) (ack - session->sendNext) <= 0) {
 		session->sendAcked = ack;
 	}
+	_diagLossBits(index, &payload[16]); // GB-Link merge: diagnostic (to be removed)
 	if (index == session->recvNext) {
+		_diag(session->recvCount < UDS_RECV_RING ? 'u' : 'f', index, ack, 1); // GB-Link merge: diagnostic (to be removed)
 		if (session->recvCount < UDS_RECV_RING) {
 			session->recvRing[(session->recvHead + session->recvCount) % UDS_RECV_RING] = payload[24];
 			++session->recvCount;
@@ -379,9 +509,11 @@ static void _onUnit(struct UDSSession* session, const uint8_t* payload) {
 		}
 	} else if ((int32_t) (index - session->recvNext) > 0 && (int32_t) (index - session->recvNext) < UDS_OUT_OF_ORDER) {
 		unsigned slot = (unsigned) index % UDS_OUT_OF_ORDER;
+		_diag(session->recvPending[slot] ? 'd' : 'p', index, ack, 1); // GB-Link merge: diagnostic (to be removed)
 		session->recvPending[slot] = true;
 		session->recvPendingByte[slot] = payload[24];
 	} else {
+		_diag((int32_t) (index - session->recvNext) < 0 ? 'd' : 'w', index, ack, 1); // GB-Link merge: diagnostic (to be removed)
 		++session->duplicateUnits;
 	}
 	session->ackOwed = true;
@@ -469,6 +601,7 @@ static void _onMessage(struct UDSSession* session, uint32_t nowMs, const struct 
 			_onUnit(session, p);
 		} else if (m->length == 24) {
 			int32_t ack = (int32_t) _get32(&p[12]);
+			_diag('a', ack, ack, 0); // GB-Link merge: diagnostic (to be removed)
 			if ((int32_t) (ack - session->sendAcked) > 0 && (int32_t) (ack - session->sendNext) <= 0) {
 				session->sendAcked = ack;
 			}
@@ -539,6 +672,7 @@ void udsSessionInit(struct UDSSession* session, const struct UDSSessionConfig* c
 	session->sendAcked = UDS_FIRST_INDEX;
 	session->sendFlushed = UDS_FIRST_INDEX;
 	session->recvNext = UDS_FIRST_INDEX;
+	_diagReset(); // GB-Link merge: diagnostic (to be removed)
 }
 
 void udsSessionStart(struct UDSSession* session, uint32_t nowMs) {
@@ -566,6 +700,7 @@ static void _beginSetup(struct UDSSession* session, uint32_t nowMs) {
 
 void udsSessionReceive(struct UDSSession* session, uint32_t nowMs, const uint8_t* frame, size_t size) {
 	struct UDSFrame parsed;
+	s_diagNowMs = nowMs; // GB-Link merge: diagnostic (to be removed)
 	if (session->state == UDS_STATE_CLOSED) {
 		return;
 	}
@@ -703,14 +838,17 @@ void udsSessionPoll(struct UDSSession* session, uint32_t nowMs) {
 			_sendSystemData(session, nowMs, false);
 		}
 	}
-	if ((int32_t) (session->sendFlushed - session->sendAcked) > 0 && _due(nowMs, session->lastResendMs, UNIT_RESEND_MS)) {
+	const uint32_t resendMs = session->config.unitResendMs ? session->config.unitResendMs : UNIT_RESEND_MS; // GB-Link merge
+	if ((int32_t) (session->sendFlushed - session->sendAcked) > 0 && _due(nowMs, session->lastResendMs, resendMs)) {
 		unsigned slot = (unsigned) session->sendAcked % UDS_SEND_RING;
-		if (_due(nowMs, session->sendRing[slot].sentMs, UNIT_RESEND_MS)) {
+		if (_due(nowMs, session->sendRing[slot].sentMs, resendMs)) {
 			session->lastResendMs = nowMs;
 			int32_t end = session->sendFlushed;
 			if ((int32_t) (end - session->sendAcked) > 2 * UDS_UNIT_WINDOW) {
 				end = session->sendAcked + 2 * UDS_UNIT_WINDOW;
 			}
+			s_diagNowMs = nowMs; // GB-Link merge: diagnostic (to be removed)
+			_diag('r', session->sendAcked, session->recvNext, (unsigned) (end - session->sendAcked));
 			_sendUnits(session, nowMs, session->sendAcked, end);
 		}
 	}
@@ -738,6 +876,8 @@ void udsSessionFlush(struct UDSSession* session, uint32_t nowMs) {
 		return;
 	}
 	if ((int32_t) (session->sendNext - session->sendFlushed) > 0) {
+		s_diagNowMs = nowMs; // GB-Link merge: diagnostic (to be removed)
+		_diag('s', session->sendFlushed, session->recvNext, (unsigned) (session->sendNext - session->sendFlushed));
 		_sendUnits(session, nowMs, session->sendFlushed, session->sendNext);
 		session->sendFlushed = session->sendNext;
 	}
