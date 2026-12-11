@@ -44,6 +44,7 @@ static bool s_swapped;
 static volatile bool s_awaitMode;
 static volatile bool s_wrongCable;
 static volatile bool s_gbaActive;
+static volatile bool s_gbaHandshake;
 static volatile TickType_t s_lastFrame;
 /* The adapter's last search report (tag 0x1C, from GB-Link firmware that sends them): ms
    since the GBA last looked for a group (0xFFFF: not yet), and when it came. */
@@ -92,7 +93,10 @@ static void frame_complete(void)
     else if (s_partial.bytes[2] == PICO_LINK_CHANNEL_DATA)
     {
         if (s_partial.length >= HEADER_LENGTH + 4 && s_partial.bytes[HEADER_LENGTH] == 0x0E)
-            s_gbaActive = s_partial.bytes[HEADER_LENGTH + 1] != 0;   /* dbgAnyRx */
+        {
+            s_gbaActive = s_partial.bytes[HEADER_LENGTH + 1] != 0;      /* dbgAnyRx */
+            s_gbaHandshake = s_partial.bytes[HEADER_LENGTH + 2] != 0;   /* dbgNintendo */
+        }
 
         const uint8_t slot = s_frameLogCount % FRAME_LOG_SLOTS;
         const uint8_t copy = s_partial.length < FRAME_LOG_BYTES ? (uint8_t)s_partial.length : FRAME_LOG_BYTES;
@@ -152,6 +156,10 @@ static void feed(uint8_t byte)
 static void send_set_mode(void)
 {
     static const uint8_t set_mode_rfu[] = {0x00, 0x07, 0x00};
+    /* The GB-Link's port may still be at 5 V from its Game Boy mode (the 3DS mode, common/vc_mode.c, or a client on its USB), and the
+       mode does not change it: 3.3 V for the GBA first. */
+    static const uint8_t voltage_3v3[] = {0x40};
+    if (s_port == PICO_PORT_UART) pico_link_send(PICO_LINK_CHANNEL_COMMAND, voltage_3v3, sizeof(voltage_3v3));
     if (pico_link_send(PICO_LINK_CHANNEL_COMMAND, set_mode_rfu, sizeof(set_mode_rfu))) ++s_modeSent;
 }
 
@@ -236,6 +244,7 @@ static void link_task(void *arg)
             {
                 s_awaitMode = false;
                 s_gbaActive = false;
+                s_gbaHandshake = false;
                 s_searchReports = false;
             }
         }
@@ -319,6 +328,7 @@ bool pico_link_set_port(pico_port_t port)
     s_awaitMode = false;
     s_wrongCable = false;
     s_gbaActive = false;
+    s_gbaHandshake = false;
     s_searchReports = false;
     s_firstFrameLength = 0;
     pico_link_reset_inbound();
@@ -387,6 +397,7 @@ uint32_t pico_link_mode_sent(void) { return s_modeSent; }
 bool pico_link_await_mode(void) { return s_awaitMode; }
 bool pico_link_wrong_cable(void) { return s_wrongCable; }
 bool pico_link_gba_active(void) { return s_gbaActive; }
+bool pico_link_gba_handshake(void) { return s_gbaHandshake; }
 int64_t pico_link_gba_search_age_ms(void)
 {
     if (!s_searchReports) return -1;

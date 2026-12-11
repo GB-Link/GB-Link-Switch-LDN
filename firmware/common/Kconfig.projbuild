@@ -99,12 +99,15 @@ config BRIDGE_STATUS_LED_GPIO
     int "GPIO driving the status LED (-1: none)"
     range -1 48
     default 15 if IDF_TARGET_ESP32C6
+    default 21 if IDF_TARGET_ESP32S3
+    default 27 if IDF_TARGET_ESP32C5
     default -1
     help
-        In the Game Boy and 3DS Virtual Console mode the LED blinks while the board looks for
-        its partner, stays lit for three seconds once the partner is there, and is off
-        otherwise. GPIO15 is the green LED on the GB-Link Wireless Adapter board and the user
-        LED on a XIAO ESP32-C6.
+        The LED blinks while the board looks for its partner (in the Nintendo Switch mode:
+        while the GBA leads a group or looks for one to join), stays lit for three seconds
+        once the partner is there, and is off otherwise. GPIO15 is the green LED on the
+        GB-Link Wireless Adapter board and the user LED on a XIAO ESP32-C6; the user LED is
+        GPIO21 on a XIAO ESP32-S3 and GPIO27 on a XIAO ESP32-C5. The XIAO ESP32-C3 has none.
 config BRIDGE_STATUS_LED_ACTIVE_LOW
     bool "The status LED lights when its GPIO is low"
     default y

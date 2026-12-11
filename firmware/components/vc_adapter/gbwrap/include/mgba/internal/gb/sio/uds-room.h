@@ -74,6 +74,9 @@ struct UDSRoomHost {
 	uint8_t id; // the network info's id byte (part of the data key's counter)
 	uint8_t appData[16]; // the first 16 bytes of the beacon's application data
 	uint8_t appDataSize;
+	uint16_t attributes; // GB-Link merge: the network's attributes (bit 1: no more clients)
+	uint8_t totalNodes; // GB-Link merge: the nodes in the network now, the host's own included
+	uint8_t maxNodes; // GB-Link merge: the most it takes
 	uint16_t nodeId; // ours, assigned by the host
 	uint8_t connectedNodes;
 };

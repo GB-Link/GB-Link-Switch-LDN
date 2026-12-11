@@ -6,6 +6,8 @@
 #include <string.h>
 #include "transport.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "ldn_wire.h"
 #include "ldn_control.h"
 
@@ -30,12 +32,16 @@ static uint32_t get32(const uint8_t *p)
 static void put32(uint8_t *p, uint32_t n)
 { for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(n >> (8 * i)); }
 
-static void send_frame(uint8_t kind, const uint8_t *payload, size_t length)
+/* Frames go out from the console task and, in 3DS mode, from the wrapper's task (kind 9): one at a time. */
+static SemaphoreHandle_t send_lock;
+
+static void send_frame_as(uint8_t kind, uint32_t request_id, const uint8_t *payload, size_t length)
 {
     static uint8_t frame[MAX_FRAME], encoded[MAX_FRAME + 32];
     if (length > MAX_FRAME - 16) return;
+    if (send_lock) xSemaphoreTake(send_lock, portMAX_DELAY);
     frame[0] = 1; frame[1] = kind;
-    put32(frame + 2, request); put32(frame + 6, session);
+    put32(frame + 2, request_id); put32(frame + 6, session);
     frame[10] = length & 255; frame[11] = length >> 8;
     memcpy(frame + 12, payload, length);
     put32(frame + 12 + length, crc32(frame, 12 + length));
@@ -50,7 +56,10 @@ static void send_frame(uint8_t kind, const uint8_t *payload, size_t length)
     }
     encoded[code_at] = code; encoded[out++] = 0;
     bridge_transport_write(encoded, out);
+    if (send_lock) xSemaphoreGive(send_lock);
 }
+
+static void send_frame(uint8_t kind, const uint8_t *payload, size_t length) { send_frame_as(kind, request, payload, length); }
 
 static void (*rfu_handler)(const uint8_t *, size_t);
 
@@ -67,18 +76,33 @@ void ldn_wire_send_rfu(const uint8_t *frame, size_t length)
     request = saved;
 }
 
+static void (*vc_handler)(const uint8_t *, size_t);
+static const char *extra_capabilities = "";
+
+void ldn_wire_set_vc_handler(void (*handler)(const uint8_t *, size_t)) { vc_handler = handler; }
+void ldn_wire_set_capabilities(const char *more) { extra_capabilities = more ? more : ""; }
+
+void ldn_wire_send_vc(const uint8_t *message, size_t length)
+{
+    if (active) send_frame_as(9, 0, message, length);
+}
+
 bool ldn_wire_active(void) { return active; }
 bool ldn_wire_between_frames(void) { return used == 0; }
 void ldn_wire_session(uint32_t value) { session = value; }
 void ldn_wire_enable(void)
 {
+    static StaticSemaphore_t lock_space;
+    if (!send_lock) send_lock = xSemaphoreCreateMutexStatic(&lock_space);
     active = true;
     /* New host connection: session 0 until LDN_BEGIN. */
     session = 0;
     esp_log_level_set("*", ESP_LOG_NONE);
     const uint8_t zero = 0;
+    xSemaphoreTake(send_lock, portMAX_DELAY);
     bridge_transport_write(&zero, 1);
-    ldn_wire_printf("LDN_HELLO 1 %s dynamic-session,scan,auth,udp 1472\n", CONFIG_IDF_TARGET);
+    xSemaphoreGive(send_lock);
+    ldn_wire_printf("LDN_HELLO 1 %s dynamic-session,scan,auth,udp%s 1472\n", CONFIG_IDF_TARGET, extra_capabilities);
 }
 
 int ldn_wire_printf(const char *format, ...)
@@ -147,6 +171,9 @@ void ldn_wire_feed(uint8_t value, void (*dispatch)(const char *))
         command[start] = 0;
     } else if (frame[1] == 7 && length) {
         if (rfu_handler) rfu_handler(frame + 12, length);
+        request = 0; return;
+    } else if (frame[1] == 8 && length) {
+        if (vc_handler) vc_handler(frame + 12, length);
         request = 0; return;
     } else { request = 0; return; }
     if (incoming_session != session && strcmp(command, "LDN_HELLO") && strncmp(command, "LDN_BEGIN ", 10))

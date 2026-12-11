@@ -52,6 +52,7 @@ static esp_timer_handle_t s_beacon_timer;
 static uint8_t *s_beacon; /* MAX_MPDU */
 static uint8_t *s_event;  /* RX_HEADER + MAX_MPDU: promiscuous_rx, on the Wi-Fi task only */
 static size_t s_beacon_length;
+static volatile bool s_beacon_held; /* GB-Link merge */
 static uint16_t s_beacon_sequence;
 /* Frames go out at TX_RATE, beacons at BEACON_RATE, at TX_POWER at most. ESP-IDF 6.1's esp_wifi_80211_tx takes each frame's rate
  * from esp_wifi_config_80211_tx's setting at the call (1 Mbit/s when that is unset; esp_wifi_config_80211_tx_rate's setting goes
@@ -223,7 +224,7 @@ static void beacon_tick(void *unused)
 {
     (void)unused;
     if (xSemaphoreTake(s_tx_lock, 0) != pdTRUE) return; /* a frame is going out; next tick */
-    if (s_running && s_beacon_length >= 36) {
+    if (s_running && s_beacon_length >= 36 && !s_beacon_held) { /* GB-Link merge: s_beacon_held */
         const uint64_t timestamp = (uint64_t)esp_timer_get_time();
         for (int i = 0; i < 8; ++i) s_beacon[24 + i] = (uint8_t)(timestamp >> (8 * i));
         const uint16_t sequence_control = (uint16_t)((s_beacon_sequence++ & 0x0FFF) << 4);
@@ -433,6 +434,11 @@ esp_err_t radio_set_beacon(const uint8_t *mpdu, size_t length)
     s_beacon_length = length;
     xSemaphoreGive(s_tx_lock);
     return ESP_OK;
+}
+
+void radio_hold_beacon(bool hold) /* GB-Link merge */
+{
+    s_beacon_held = hold;
 }
 
 void radio_set_watch(const uint8_t mac[6])

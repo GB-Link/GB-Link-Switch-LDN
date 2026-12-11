@@ -45,10 +45,16 @@
  * payload is one frame of the Pico's own serial protocol (| 47 42 | channel | length:u16 LE | payload |), so the host that stands in
  * for a Pico (mGBA) speaks exactly what a real one does. */
 #define UDS_CMD_GB_PICO 0x13    /* {Pico frame}: from the Pico (data: the bytes it shifted in; status) */
+/* GB-Link merge: with GB_START's SELF_PACED, the 3DS's next unit between the host's phases (udsWirePeek): `high` is the sync range the
+ * host waits for; flags bit 0 has any other unit answered. -> GB_PEEK {result:u8 (enum UDSWirePeek), unit:u8} */
+#define UDS_CMD_GB_PEEK 0x14    /* {high:u8, flags:u8} */
+#define UDS_GB_PEEK_ANSWER 0x01
 #define UDS_GB_START_LOG 0x01
 #define UDS_GB_START_PICO 0x02
 #define UDS_GB_START_DETECT 0x04 /* 1.7 on, with PICO: the title is not used; the cartridge's first sync tells its generation */
 #define UDS_GB_START_PORT 0x08   /* 1.9 on (VC-Adapter board build): the cartridge is on this board's own link port (CONFIG_UDS_LINK_PORT), clocked as PICO */
+#define UDS_GB_START_SELF_PACED 0x10 /* GB-Link merge: with GB_XFER, the host clocks at its own pace as a cartridge does (a page's trade
+                                           engine): the wire's rules for such a master (udsWireSetMaster) */
 
 /* Device -> host. */
 #define UDS_EVT_HELLO_ACK 0x81 /* {proto:u8, fw_major:u8, fw_minor:u8, factory_mac[6]}, 1.8 on + {features:u8} */
@@ -70,6 +76,7 @@
 #define UDS_EVT_GB_STATS 0x92  /* 10 x u32 LE: beacons, frames sent, frames received, dropped (decrypt, replay, other), tx failed,
                                   units sent, units received, transfers; every 5 s */
 #define UDS_EVT_GB_PICO 0x93   /* {Pico frame}: to the Pico (command: set the mode, the timing; data: the bytes to clock) */
+#define UDS_EVT_GB_PEEK 0x94   /* GB-Link merge: {result:u8, unit:u8}, echoes the GB_PEEK seq */
 
 #define UDS_TX_NO_ACK 0x01
 #define UDS_RX_TRUNCATED 0x01

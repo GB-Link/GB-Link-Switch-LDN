@@ -40,6 +40,8 @@ esp_err_t radio_set_channel(uint8_t channel);
 esp_err_t radio_tx(const uint8_t *mpdu, size_t length);
 /* Installs the periodic beacon template (an empty one clears it). */
 esp_err_t radio_set_beacon(const uint8_t *mpdu, size_t length);
+/* GB-Link merge: holds the beacon back (while the radio is away from the network's channel for a moment), or lets it go again. */
+void radio_hold_beacon(bool hold);
 void radio_set_watch(const uint8_t mac[6]);
 void radio_get_stats(uds_stats_t *stats);
 

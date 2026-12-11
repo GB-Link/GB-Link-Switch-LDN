@@ -64,6 +64,7 @@ static uint32_t s_modeSent;
 static volatile bool s_awaitMode;
 static volatile bool s_wrongCable;
 static volatile bool s_gbaActive;
+static volatile bool s_gbaHandshake;
 /* The client's adapter reports when its GBA last looked for a group, as GB-Link firmware
    does (the web client's emulator). This chip's adapter is asked directly. */
 static volatile bool s_searchReports;
@@ -112,7 +113,10 @@ static void frame_complete(const pico_frame_t *frame)
     {
         if (frame->length >= HEADER_LENGTH + 4 && frame->length < HEADER_LENGTH + CHUNK_LENGTH &&
             frame->bytes[HEADER_LENGTH] == 0x0E)
-            s_gbaActive = frame->bytes[HEADER_LENGTH + 1] != 0;   /* dbgAnyRx */
+        {
+            s_gbaActive = frame->bytes[HEADER_LENGTH + 1] != 0;      /* dbgAnyRx */
+            s_gbaHandshake = frame->bytes[HEADER_LENGTH + 2] != 0;   /* dbgNintendo */
+        }
 
         const uint8_t slot = s_frameLogCount % FRAME_LOG_SLOTS;
         const uint8_t copy = frame->length < FRAME_LOG_BYTES ? (uint8_t)frame->length : FRAME_LOG_BYTES;
@@ -368,6 +372,7 @@ bool pico_link_set_port(pico_port_t port)
     s_awaitMode = false;
     s_wrongCable = false;
     s_gbaActive = false;
+    s_gbaHandshake = false;
     s_searchReports = false;
     s_firstFrameLength = 0;
     pico_link_reset_inbound();
@@ -445,6 +450,7 @@ uint32_t pico_link_mode_sent(void) { return s_modeSent; }
 bool pico_link_await_mode(void) { return s_awaitMode; }
 bool pico_link_wrong_cable(void) { return s_wrongCable; }
 bool pico_link_gba_active(void) { return s_gbaActive; }
+bool pico_link_gba_handshake(void) { return s_gbaHandshake; }
 
 int64_t pico_link_gba_search_age_ms(void)
 {

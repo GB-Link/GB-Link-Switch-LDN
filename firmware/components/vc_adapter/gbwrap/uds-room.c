@@ -22,7 +22,10 @@ enum {
 	NETWORK_INFO_TYPE = 21,
 	NETWORK_INFO_MIN = 0x34, // tag body up to the application data
 	NET_COMM_ID = 4,
+	NET_ATTRIBUTES = 10, // GB-Link merge
 	NET_NETWORK_ID = 12,
+	NET_TOTAL_NODES = 16, // GB-Link merge
+	NET_MAX_NODES = 17, // GB-Link merge
 	NET_APPDATA_SIZE = 0x33,
 	NET_APPDATA = 0x34,
 
@@ -195,6 +198,9 @@ bool udsRoomParseBeacon(const uint8_t* data, size_t size, struct UDSRoomHost* ho
 		if (id == TAG_VENDOR && length >= NETWORK_INFO_MIN && body[3] == NETWORK_INFO_TYPE) {
 			host->commId = _be32(&body[NET_COMM_ID]);
 			host->networkId = _be32(&body[NET_NETWORK_ID]);
+			host->attributes = _be16(&body[NET_ATTRIBUTES]); // GB-Link merge
+			host->totalNodes = body[NET_TOTAL_NODES]; // GB-Link merge
+			host->maxNodes = body[NET_MAX_NODES]; // GB-Link merge
 			host->id = body[8];
 			size_t appSize = body[NET_APPDATA_SIZE];
 			if (NET_APPDATA + appSize > length) {

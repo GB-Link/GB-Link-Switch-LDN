@@ -126,6 +126,12 @@ void gba_vcc_poll(int64_t now_us)
     printf("LDN_GBA_VCC %d %s\n", mv, kStates[state]);
 }
 
+gba_vcc_state_t gba_vcc_now(void)
+{
+    if (!s_ready || s_unwired || s_shown < 0) return GBA_VCC_UNWIRED;
+    return (gba_vcc_state_t)s_shown;
+}
+
 void gba_vcc_report(void)
 {
     if (!s_ready || s_unwired) { printf("LDN_GBA_VCC unwired\n"); return; }
@@ -156,6 +162,7 @@ void gba_vcc_start(void) {}
 void gba_vcc_report(void) { printf("LDN_GBA_VCC unwired\n"); }
 void gba_vcc_stop(void) {}
 gba_vcc_state_t gba_vcc_boot_state(void) { return GBA_VCC_UNWIRED; }
+gba_vcc_state_t gba_vcc_now(void) { return GBA_VCC_UNWIRED; }
 void gba_vcc_poll(int64_t now_us) { (void)now_us; }
 
 #endif

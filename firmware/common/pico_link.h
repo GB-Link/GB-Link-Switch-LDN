@@ -54,9 +54,14 @@ uint32_t pico_link_mode_sent(void);
 bool pico_link_await_mode(void);
 bool pico_link_wrong_cable(void);
 bool pico_link_gba_active(void);
+/* The GBA's wireless adapter handshake has reached the adapter (its 0x494E word): a GBA game uses the link. A Game Boy game that
+   clocks the port, at a Cable Club receptionist, never makes it. */
+bool pico_link_gba_handshake(void);
 /* Which adapter carries the link: this board's own, on its link-port pins (true), or a
    GB-Link on the UART pins (false). */
 bool pico_link_on_board(void);
+/* A GB-Link on the UART pins carries the link. */
+bool pico_link_on_gblink(void);
 /* How long ago the GBA last looked for a group to join, in ms (INT64_MAX before it has);
    -1 when its adapter does not report searches (GB-Link firmware without the reports, or
    a host-port client that sends none). */

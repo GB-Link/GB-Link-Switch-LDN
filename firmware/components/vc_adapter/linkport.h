@@ -40,6 +40,10 @@ enum linkport_power {
  * pin. */
 enum linkport_power linkport_power(uint32_t *millivolts);
 
+/* GB-Link merge: a port with no power on pin 1 is taken as one with a Game Boy on it (LINKPORT_POWER_UNKNOWN): some Game Boys and
+ * cables leave pin 1 unpowered, and the board knows a Game Boy is there some other way (board_mode_for_3ds_room). */
+void linkport_assume_power(bool on);
+
 /* Watches the clock line for a little more than one bit at 8192 Hz (125 us): true if it went low, which this board did not do, so the
  * other side is clocking a byte of its own (or the line is stuck low: no console, or one switched off). */
 bool linkport_clock_busy(void);

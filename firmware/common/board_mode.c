@@ -14,11 +14,16 @@
 
 static const char *const kNames[] = {"LDN", "UDS", "WA", "GB"};
 
-/* Survives a software restart, not a power-up: the mode a client asked for. */
+/* Survives a software restart, not a power-up: the mode a client asked for, and for the 3DS mode whether a 3DS's room was heard
+   (REQUEST_ROOM) with the Game Boy behind a GB-Link (REQUEST_GBLINK). */
 #define REQUEST_MAGIC 0x4D4F4400u
+#define REQUEST_ROOM 0x40u
+#define REQUEST_GBLINK 0x80u
+#define REQUEST_MODE(request) ((request) & 0xFFu & ~(REQUEST_ROOM | REQUEST_GBLINK))
 static RTC_NOINIT_ATTR uint32_t s_request;
 
 static board_mode_t s_current = BOARD_MODE_LDN;
+static bool s_for_room, s_gblink;
 
 const char *board_mode_name(board_mode_t mode)
 {
@@ -39,16 +44,33 @@ bool board_mode_take_request(board_mode_t *mode)
 {
     const uint32_t request = s_request;
     s_request = 0;
-    if ((request & 0xFFFFFF00u) != REQUEST_MAGIC || (request & 0xFF) > BOARD_MODE_GB) return false;
-    *mode = (board_mode_t)(request & 0xFF);
+    const uint32_t asked = REQUEST_MODE(request);
+    if ((request & 0xFFFFFF00u) != REQUEST_MAGIC || asked > BOARD_MODE_GB) return false;
+    *mode = (board_mode_t)asked;
+    s_for_room = asked == BOARD_MODE_UDS && (request & REQUEST_ROOM);
+    s_gblink = s_for_room && (request & REQUEST_GBLINK);
     return true;
+}
+
+bool board_mode_for_3ds_room(void) { return s_for_room; }
+bool board_mode_gblink(void) { return s_gblink; }
+
+static void __attribute__((noreturn)) restart(uint32_t request, const char *note)
+{
+    s_request = request;
+    printf("LDN_MODE_RESTART %s%s\n", board_mode_name((board_mode_t)REQUEST_MODE(request)), note);
+    bridge_transport_flush();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
 }
 
 void board_mode_restart_into(board_mode_t mode)
 {
-    s_request = REQUEST_MAGIC | (uint32_t)mode;
-    printf("LDN_MODE_RESTART %s\n", board_mode_name(mode));
-    bridge_transport_flush();
-    vTaskDelay(pdMS_TO_TICKS(50));
-    esp_restart();
+    restart(REQUEST_MAGIC | (uint32_t)mode, "");
+}
+
+void board_mode_restart_for_3ds_room(bool gblink)
+{
+    restart(REQUEST_MAGIC | REQUEST_ROOM | (gblink ? REQUEST_GBLINK : 0) | (uint32_t)BOARD_MODE_UDS,
+            gblink ? " 3DS-room GB-Link" : " 3DS-room");
 }

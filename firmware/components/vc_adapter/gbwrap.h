@@ -86,4 +86,8 @@ typedef struct {
 /* Any task: the snapshot the wrapper task last published (every pass while active). */
 void gbwrap_get_status(gbwrap_status_t *status);
 
+/* GB-Link merge: whether an 802.11 beacon (`frame`, from its header on) is a 3DS's Virtual Console Pokemon room: its generation (1 or
+ * 2), with the room's network id, or 0. A board's own room is not a 3DS's. Any task: it looks at nothing else. */
+int gbwrap_ds_room(const uint8_t *frame, size_t length, uint32_t *network_id);
+
 #endif

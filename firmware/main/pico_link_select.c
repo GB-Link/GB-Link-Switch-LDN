@@ -31,6 +31,7 @@
     bool part##_await_mode(void);                                                               \
     bool part##_wrong_cable(void);                                                              \
     bool part##_gba_active(void);                                                               \
+    bool part##_gba_handshake(void);                                                            \
     int64_t part##_gba_search_age_ms(void);                                                     \
     void part##_reset_inbound(void);                                                            \
     void part##_bootsel(void);                                                                  \
@@ -142,6 +143,7 @@ void pico_link_start(void)
 }
 
 bool pico_link_on_board(void) { return s_decided && !s_gblink; }
+bool pico_link_on_gblink(void) { return s_decided && s_gblink; }
 bool pico_link_set_port(pico_port_t port) { return PART(set_port)(port); }
 pico_port_t pico_link_port(void) { return PART(port)(); }
 void pico_link_feed_host(const uint8_t *bytes, size_t length) { PART(feed_host)(bytes, length); }
@@ -165,6 +167,7 @@ uint32_t pico_link_mode_sent(void) { return PART(mode_sent)(); }
 bool pico_link_await_mode(void) { return PART(await_mode)(); }
 bool pico_link_wrong_cable(void) { return PART(wrong_cable)(); }
 bool pico_link_gba_active(void) { return PART(gba_active)(); }
+bool pico_link_gba_handshake(void) { return PART(gba_handshake)(); }
 int64_t pico_link_gba_search_age_ms(void) { return PART(gba_search_age_ms)(); }
 void pico_link_reset_inbound(void) { PART(reset_inbound)(); }
 void pico_link_bootsel(void) { PART(bootsel)(); }

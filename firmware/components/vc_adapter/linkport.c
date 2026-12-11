@@ -4,6 +4,7 @@
  */
 #include "linkport.h"
 
+#include "gblink_port.h" /* GB-Link merge */
 #include "sdkconfig.h"
 
 #if CONFIG_UDS_LINK_PORT
@@ -56,6 +57,7 @@ static adc_oneshot_unit_handle_t s_adc;
 static adc_cali_handle_t s_cali;
 static adc_channel_t s_sense_channel;
 static bool s_sense_ok;
+static bool s_assume_power; /* GB-Link merge */
 
 static void sense_init(void)
 {
@@ -81,6 +83,7 @@ static void sense_init(void)
 
 esp_err_t linkport_init(void)
 {
+    if (gblink_port_used()) return gblink_port_init(); /* GB-Link merge: the port is a GB-Link's (gblink_port.h) */
     s_half_cycles = (uint32_t)((uint64_t)esp_rom_get_cpu_ticks_per_us() * 1000000u / (2u * CLOCK_HZ));
     if (!s_half_cycles) s_half_cycles = 1;
     /* Open drain, released (high) from the start and between bytes: the clock and this board's serial out. */
@@ -123,11 +126,13 @@ esp_err_t linkport_init(void)
 
 bool linkport_enabled(void)
 {
+    if (gblink_port_used()) return gblink_port_enabled(); /* GB-Link merge */
     return s_enabled;
 }
 
 enum linkport_power linkport_power(uint32_t *millivolts)
 {
+    if (gblink_port_used()) return gblink_port_power(millivolts); /* GB-Link merge */
     if (millivolts) *millivolts = 0;
     if (!s_sense_ok) return LINKPORT_POWER_UNKNOWN;
     int raw = 0, mv = 0;
@@ -135,12 +140,18 @@ enum linkport_power linkport_power(uint32_t *millivolts)
     if (!s_cali || adc_cali_raw_to_voltage(s_cali, raw, &mv) != ESP_OK) mv = raw * 3100 / 4095; /* uncalibrated: roughly */
     const uint32_t port_mv = (uint32_t)mv * SENSE_DIVIDER;
     if (millivolts) *millivolts = port_mv;
-    if (port_mv < SENSE_OFF_MV) return LINKPORT_POWER_OFF;
+    if (port_mv < SENSE_OFF_MV) return s_assume_power ? LINKPORT_POWER_UNKNOWN : LINKPORT_POWER_OFF; /* GB-Link merge */
     return port_mv < SENSE_GB_MV ? LINKPORT_POWER_GBA : LINKPORT_POWER_GB;
+}
+
+void linkport_assume_power(bool on) /* GB-Link merge */
+{
+    s_assume_power = on;
 }
 
 bool linkport_clock_busy(void)
 {
+    if (gblink_port_used()) return false; /* GB-Link merge: the GB-Link's clock line is not this board's to watch */
     const int64_t end = esp_timer_get_time() + BUSY_WATCH_US;
     do {
         if (!gpio_get_level(PIN_SC)) return true;
@@ -159,6 +170,7 @@ static inline void wait_from(uint32_t *mark, uint32_t cycles)
 
 uint8_t linkport_exchange(uint8_t out)
 {
+    if (gblink_port_used()) return gblink_port_exchange(out); /* GB-Link merge */
     /* The byte goes out as the GB-Link's Pico sends one: fast, push-pull, in one piece. At 8192 Hz a byte took a millisecond, and a
      * cartridge that re-armed its serial port in the middle of one (Pokemon re-arms in its serial interrupt, which waits behind the
      * frame's other work) shifted only its tail and lost its place in every byte after: the first hardware run read the cartridge's
@@ -188,6 +200,10 @@ uint8_t linkport_exchange(uint8_t out)
 
 void linkport_release(void)
 {
+    if (gblink_port_used()) { /* GB-Link merge */
+        gblink_port_release();
+        return;
+    }
     if (!s_enabled) return;
     linkport_slave_stop(); /* GB-Link merge */
     linkport_answer(-1);
@@ -389,6 +405,10 @@ static bool answer_install(void)
 
 void linkport_answer(int byte)
 {
+    if (gblink_port_used()) { /* GB-Link merge */
+        gblink_port_answer(byte);
+        return;
+    }
     if (!s_enabled) return;
     if (byte < 0) {
         s_answer_byte = -1;
@@ -476,6 +496,7 @@ void linkport_slave_edges(uint32_t *bit_min_us, uint32_t *bit_max_us, uint32_t *
 
 bool linkport_answer_taken(uint8_t *in)
 {
+    if (gblink_port_used()) return gblink_port_answer_taken(in); /* GB-Link merge */
     if (!s_answer_new) return false;
     s_answer_new = false;
     *in = s_answer_in;
@@ -498,6 +519,11 @@ enum linkport_power linkport_power(uint32_t *millivolts)
 {
     if (millivolts) *millivolts = 0;
     return LINKPORT_POWER_UNKNOWN;
+}
+
+void linkport_assume_power(bool on) /* GB-Link merge */
+{
+    (void)on;
 }
 
 bool linkport_clock_busy(void)

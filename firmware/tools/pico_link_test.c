@@ -11,7 +11,9 @@
    Timeline: adapter powers after the board, restarts, a USB host takes it over, then it
    restarts with a GBA attached. Entering the mode resets the adapter, so a SetMode that
    reaches an adapter already in the mode and reporting to this board is a failure. Then
-   its firmware starts reporting searches, the GBA searches, and the adapter goes silent. */
+   its firmware starts reporting searches, the GBA searches, and the adapter goes silent.
+   The adapter starts with its port at 5 V, as the 3DS mode (vc_mode.c) or a client on its USB
+   leaves it after its Game Boy mode: every mode entry must find the port back at 3.3 V. */
 
 #include "../common/pico_link.c"
 
@@ -28,7 +30,10 @@ static struct
     TickType_t next_report;
     unsigned entries;     /* times the mode was entered */
     unsigned disrupted;   /* of those, while in the mode and reporting to this board */
-} g_adapter;
+    bool volts5;          /* its link port at 5 V */
+    unsigned entries_at_5v;
+} g_adapter = {.volts5 = true};
+
 
 static TickType_t g_now, g_until;
 static unsigned g_requests;   /* SetMode frames the board put on the UART */
@@ -51,12 +56,19 @@ static void adapter_status(uint16_t code)
 static void adapter_hears(const uint8_t *frame, size_t length)
 {
     if (!g_adapter.powered) return;
+    /* The board sends a voltage just before SetMode (send_set_mode): it is taken with the SetMode. */
+    if (length == HEADER_LENGTH + 1 && frame[2] == PICO_LINK_CHANNEL_COMMAND && (frame[HEADER_LENGTH] & 0xFE) == 0x40)
+    {
+        g_adapter.volts5 = frame[HEADER_LENGTH] == 0x41;
+        return;
+    }
     const bool healthy = g_adapter.in_mode && g_adapter.to_uart;
     g_adapter.to_uart = true;
     const bool set_mode = length == HEADER_LENGTH + 3 && frame[2] == PICO_LINK_CHANNEL_COMMAND &&
                           frame[HEADER_LENGTH] == 0x00 && frame[HEADER_LENGTH + 1] == 0x07;
     if (!set_mode) return;
     if (healthy) ++g_adapter.disrupted;
+    if (g_adapter.volts5) ++g_adapter.entries_at_5v;
     ++g_adapter.entries;
     g_adapter.in_mode = true;
     adapter_status(0xFF08);
@@ -156,7 +168,10 @@ static void time_passes(TickType_t ticks)
         {
         case POWER_ON: adapter_power(true); break;
         case POWER_OFF: adapter_power(false); break;
-        case USB_HOST_SPEAKS: g_adapter.to_uart = false; break;
+        case USB_HOST_SPEAKS: /* in its Game Boy mode, at 5 V */
+            g_adapter.to_uart = false;
+            g_adapter.volts5 = true;
+            break;
         case GBA_ON: g_adapter.gba = true; break;
         case CHECK_LINKED:
             check(g_adapter.in_mode && g_adapter.to_uart && s_awaitMode, event->what);
@@ -270,6 +285,7 @@ int main(void)
     g_task(NULL);
     check(g_next_event == sizeof(g_events) / sizeof(g_events[0]), "the whole timeline ran");
     check(g_adapter.disrupted == 0, "no request ever reached an adapter that was in the mode and reporting here");
+    check(g_adapter.entries_at_5v == 0, "the adapter's port is back at 3.3 V before it enters the mode");
     printf("on the wires: %u requests, %u mode entries, %u disruptive\n", g_requests, g_adapter.entries, g_adapter.disrupted);
 
     /* Host port: the host manages the adapter. The board does not re-request the mode

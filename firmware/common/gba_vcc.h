@@ -17,6 +17,8 @@ void gba_vcc_start(void);
    where the divider on pin 1 holds it within a few tenths of a volt. */
 gba_vcc_state_t gba_vcc_boot_state(void);
 void gba_vcc_poll(int64_t now_us);
+/* Pin 1 as last settled (gba_vcc_poll), UNWIRED with nothing to read it. */
+gba_vcc_state_t gba_vcc_now(void);
 /* Prints pin 1 now as an LDN_GBA_VCC line (for LDN_INFO). */
 void gba_vcc_report(void);
 /* Lets go of the ADC, for the Virtual Console mode, whose link port reads pin 1 itself. */

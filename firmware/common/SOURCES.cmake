@@ -20,6 +20,7 @@ set(BRIDGE_SOURCES
     "${BRIDGE_COMMON}/ldn_host.c"
     "${BRIDGE_COMMON}/gba_vcc.c"
     "${BRIDGE_COMMON}/vc_mode.c"
+    "${BRIDGE_COMMON}/vc_watch.c"
     "${BRIDGE_COMMON}/board_mode.c"
     "${BRIDGE_COMMON}/status_led.c"
     "${BRIDGE_COMMON}/gbl_link.c")

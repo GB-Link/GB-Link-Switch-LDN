@@ -274,3 +274,82 @@ reading pin 1 of the GBA's link port (menuconfig, "LDN bridge") prints
 `LDN_GBA_VCC <millivolts> <off|gba|gb>` at boot and whenever pin 1 changes: `gba` is
 3.3 V, a GBA game running, and `gb` is 5 V, a Game Boy or Game Boy Color cartridge.
 In binary mode the bridge's own log lines arrive as type 3 messages.
+
+## The 3DS mode
+
+`LDN_MODE UDS` restarts the board in its 3DS mode, where it links a Game Boy Pokémon game
+with the Virtual Console release of Red, Blue, Yellow, Gold, Silver or Crystal on a 3DS.
+`LDN_MODE LDN` restarts it back in its Nintendo Switch mode, and `LDN_MODE` reports the
+current one. The 3DS mode keeps the console's framing, `LDN_HELLO` and the `LDN_KEY`
+commands; the 3DS key is stored as `LDN_KEY slot0x2DKeyN <32 hex digits>` and reported by
+`LDN_KEYS`, never read back.
+
+The Nintendo Switch mode also goes to the 3DS mode by itself, for a Game Boy whose pin 1 the
+board cannot read: one behind a GB-Link on the board's UART, or one on the board's own link
+port that leaves pin 1 unpowered. With the 3DS key stored and no host on the console, the board
+listens for a 3DS's Virtual Console room while it waits for a GBA (not while pin 1 shows a GBA
+game's 3.3 V), and on hearing one restarts with `LDN_MODE_RESTART UDS 3DS-room`, or
+`LDN_MODE_RESTART UDS 3DS-room GB-Link` with the Game Boy on the GB-Link's port, which the board
+puts in its Game Boy mode at 5 V. It restarts back in its Nintendo Switch mode (the GB-Link's
+port at 3.3 V again) after two minutes with no Game Boy at a receptionist, or one minute after
+the Game Boy has left; a host that speaks on the console keeps it in the 3DS mode.
+
+A board that can be driven by a host in this mode lists `vc-host` among `LDN_HELLO`'s
+capabilities. The host then talks to the link with two more message types:
+
+| Type | Direction | payload |
+| --- | --- | --- |
+| 8 | host -> device | `type:1 \| seq:1 \| body`: a request to the link |
+| 9 | device -> host | `type:1 \| seq:1 \| body`: a reply (with the request's seq) or an event |
+
+Type 8 is accepted without a session check and is not acknowledged; type 9 has request id
+0. The `type` values are those of `firmware/components/vc_adapter/uds_wire.h`:
+
+| type | Direction | body |
+| --- | --- | --- |
+| `0x09` PING | host -> device | anything; keeps the link alive |
+| `0x10` GB_START | host -> device | `flags:1 \| title:16 \| name:20` -> STATUS |
+| `0x11` GB_XFER | host -> device | `byte:1`: one transfer the host clocked -> GB_REPLY |
+| `0x12` GB_STOP | host -> device | empty -> STATUS |
+| `0x13` GB_PICO | host -> device | a GB-Link frame, as the GB-Link the board clocks |
+| `0x14` GB_PEEK | host -> device | `range:1 \| flags:1`: a look at the 3DS's next byte -> GB_PEEKED |
+| `0x82` STATUS | device -> host | `request type:1 \| result:4` (signed, LE; 0 is success) |
+| `0x84` LOG | device -> host | text |
+| `0x90` GB_STATE | device -> host | `room:1 \| session:1 \| phase:1 \| generation:1 \| channel:1`, when it changes |
+| `0x91` GB_REPLY | device -> host | `byte:1 \| phase:1`: the byte the 3DS's end shifted back |
+| `0x92` GB_STATS | device -> host | ten counters, every 5 s |
+| `0x93` GB_PICO | device -> host | a GB-Link frame for the GB-Link the host stands in for |
+| `0x94` GB_PEEKED | device -> host | `result:1 \| byte:1` |
+
+GB_START's `title` is the game's cartridge header title (offset 0x134), which tells the
+board the game's generation, and `name` is the name the 3DS shows, ten UTF-16LE units.
+Its flags:
+
+| Bit | Meaning |
+| --- | --- |
+| 0 | Send LOG messages |
+| 1 | The board clocks and the host answers as a GB-Link (GB_PICO both ways) |
+| 2 | With bit 1: the title is unknown; the game's first sync tells its generation |
+| 4 | With GB_XFER: the host clocks at its own pace, as a cartridge does |
+
+Without bit 1 the host is the Game Boy that clocks the cable: every GB_XFER is one
+transfer and its GB_REPLY the 3DS's byte. A host that sends nothing for 10 seconds is
+taken to have gone, and the link stops; a host sends PING every few seconds while it
+waits. GB_START fails with `0x105` when the board has no 3DS key and `0x106` when the
+title is not a Gen 1 or Gen 2 Pokémon game.
+
+GB_PEEK lets a host that clocks at its own pace (bit 4) read what the 3DS's player chose
+before it sends anything of its own, as a trade or battle with another player online needs:
+the 3DS's choice goes to the other player first, and the other player's comes back into the
+sync that follows. It is answered only between the host's own transfers: after a sync, a
+menu or a block, not during one. `range` is the sync range the host waits for (`0x60`,
+`0x70` or `0x80`). Flags bit 0 asks the board to answer any other byte the 3DS sends
+meanwhile, so that its game goes on to its next one. `result`:
+
+| Value | Meaning |
+| --- | --- |
+| 0 | `byte` is in `range`, or `0xFD` (a block's start): left for the transfer that takes it |
+| 1 | `byte` was another byte, answered |
+| 2 | `byte` is another byte, left (flags bit 0 clear) |
+| 3 | nothing from the 3DS yet |
+| 4 | not now: the host is in a sync, menu or block, or the 3DS's side of one is still finishing |

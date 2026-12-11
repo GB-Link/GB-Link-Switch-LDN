@@ -18,6 +18,7 @@
 #define pico_link_await_mode PICO_LINK_RENAME(await_mode)
 #define pico_link_wrong_cable PICO_LINK_RENAME(wrong_cable)
 #define pico_link_gba_active PICO_LINK_RENAME(gba_active)
+#define pico_link_gba_handshake PICO_LINK_RENAME(gba_handshake)
 #define pico_link_gba_search_age_ms PICO_LINK_RENAME(gba_search_age_ms)
 #define pico_link_reset_inbound PICO_LINK_RENAME(reset_inbound)
 #define pico_link_bootsel PICO_LINK_RENAME(bootsel)

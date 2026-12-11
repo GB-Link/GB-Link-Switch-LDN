@@ -173,6 +173,16 @@ struct UDSWire {
 #define UDS_WIRE_GAP_MS 400 // no exchange for this long ends a MENU or a PASS
 #define UDS_WIRE_LOOP3_ZEROS 10
 #define UDS_WIRE_MENU_AHEAD 12 // most units owed (sent, partner unread) before the menu stops sending, so the send window cannot fill
+#define UDS_WIRE_PEEK_ANSWER 0xFE // GB-Link merge: udsWirePeek's answer to a unit it does not leave: no sync, menu or block byte
+
+// GB-Link merge: what udsWirePeek found
+enum UDSWirePeek {
+	UDS_WIRE_PEEK_LEFT, // a unit in the range asked for, or a block's fd: left for the sync or the block that takes it
+	UDS_WIRE_PEEK_ANSWERED, // another unit, answered
+	UDS_WIRE_PEEK_WAITING, // another unit, left (no answer asked for)
+	UDS_WIRE_PEEK_NONE, // nothing from the 3DS yet
+	UDS_WIRE_PEEK_BUSY, // the master is in a phase, or the 3DS's side of its sync is still finishing
+};
 
 void udsWireInit(struct UDSWire* wire, const struct UDSUnitPort* port);
 // 2 makes syncs in the 70 and 80 ranges count as syncs too (Gen 2 picks the range by link mode); 1 (the default) only 60.
@@ -203,6 +213,14 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs);
 // The byte the slave shifts out in the next exchange. Does not change any state apart from remembering whether it came from
 // the 3DS, so it may be called any number of times.
 uint8_t udsWirePreload(struct UDSWire* wire);
+
+// GB-Link merge: the 3DS's next unit, between the phases of a master that clocks at its own pace and has no choice of its own to sync
+// (a page's trade engine, whose partner is another player online: it passes on the 3DS's choice first and syncs the other player's
+// into the 3DS once it has it, as it does with a cartridge's). The 3DS sends its unit of each exchange first and waits for ours, so
+// its sync's first unit is there before the master has sent anything. A unit in `high`'s range, or a block's fd, is told and left
+// for the sync or the block that takes it; any other is told and, with `answer`, answered with UDS_WIRE_PEEK_ANSWER so that the
+// 3DS's game goes on to its next exchange (as a cartridge's partner in its menu would let it).
+enum UDSWirePeek udsWirePeek(struct UDSWire* wire, uint8_t high, bool answer, uint8_t* unit);
 
 // The master clocked an exchange and `masterByte` arrived. Call udsWirePreload afterwards for the next one.
 void udsWireExchanged(struct UDSWire* wire, uint32_t nowMs, uint8_t masterByte);

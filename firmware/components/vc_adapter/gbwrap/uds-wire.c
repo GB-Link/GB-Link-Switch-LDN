@@ -1009,6 +1009,32 @@ static void _syncByte(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 	}
 }
 
+// GB-Link merge (see uds-wire.h)
+enum UDSWirePeek udsWirePeek(struct UDSWire* wire, uint8_t high, bool answer, uint8_t* unit) {
+	// The master's last 00 of a sync goes out with its next exchange (a game's rSB is loaded a transfer ahead), so its third loop
+	// counts as over once it has begun
+	const bool between = wire->phase == UDS_WIRE_IDLE ||
+	    (wire->phase == UDS_WIRE_SYNC && wire->syncDone && wire->syncPart != UDS_WIRE_SYNC_LOOPS12 && !wire->battle);
+	if (!between) {
+		return UDS_WIRE_PEEK_BUSY;
+	}
+	_payDebt(wire);
+	if (!_hostUnit(wire, unit)) {
+		return UDS_WIRE_PEEK_NONE;
+	}
+	if ((*unit & 0xF0) == high || *unit == 0xFD) {
+		return UDS_WIRE_PEEK_LEFT;
+	}
+	if (!answer) {
+		return UDS_WIRE_PEEK_WAITING;
+	}
+	struct UDSUnitPort* port = &wire->cable.port;
+	uint8_t host;
+	port->pop(port->context, &host);
+	_send(wire, UDS_WIRE_PEEK_ANSWER);
+	return UDS_WIRE_PEEK_ANSWERED;
+}
+
 // GB-Link merge
 void udsWireNoReply(struct UDSWire* wire) {
 	wire->preloadHost = false;

@@ -8,7 +8,9 @@
 #include "ldn_wire.h"
 #include "ldn_host.h"
 #include "pia_host.h"
+#include "status_led.h"
 #include "transport.h"
+#include "vc_watch.h"
 
 #include <stdio.h>
 #include "esp_heap_caps.h"
@@ -117,6 +119,7 @@ static struct
     uint32_t net_seq;
     bool net_unacked_noted;
     int channel_index, auth_attempts;
+    int vc_channel_index;
     bool authenticated, have_room, child_connected, session_up;
     int64_t last_host_frame_ms;
     uint32_t last_host_time;
@@ -214,6 +217,9 @@ static void send_presences(int64_t now);
 
 static const unsigned kChannels[] = {1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10};
 #define CHANNEL_COUNT (sizeof(kChannels) / sizeof(kChannels[0]))
+/* A 3DS's room (vc_watch.h) is on one of these; its beacons come every 100 ms. */
+static const unsigned kVcChannels[] = {1, 6, 11};
+#define VC_HOP_MS 300
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -936,6 +942,7 @@ void pia_bridge_stop(void)
 {
     if (!g.started) return;
     trade_shim_note(now_ms(), TRADE_SHIM_NOTE_BRIDGE_STOP, (uint16_t)g.state, 0);
+    vc_watch_poll(false);
     ldn_udp_set_handler(NULL);
     ldn_control_set_action_handler(NULL);
     ldn_session_stop();
@@ -1309,8 +1316,28 @@ static void start_union_join(void)
     }
 }
 
+/* The status LED: blinking while the board hosts a room for the GBA's group, or the GBA looks for a group and the board finds and
+   joins a Switch's room for it; lit for a few seconds once the GBA and a Switch are linked (a Switch connected to the GBA's group,
+   or the GBA to the Switch's); otherwise off, which saves the battery. */
+static status_led_t led_state(void)
+{
+    if (!g.started) return STATUS_LED_OFF;
+    switch (g.state)
+    {
+    case BR_SCAN:
+        return g.union_join || g.have_room || (searches_reported() && gba_wants_room()) ? STATUS_LED_SEARCHING : STATUS_LED_OFF;
+    case BR_HOST: return any_client() ? STATUS_LED_PARTNER : STATUS_LED_SEARCHING;
+    case BR_AUTH:
+    case BR_MEMBER:
+    case BR_NET: return STATUS_LED_SEARCHING;
+    case BR_RUN: return g.child_connected && g.session_up ? STATUS_LED_PARTNER : STATUS_LED_SEARCHING;
+    default: return STATUS_LED_OFF;
+    }
+}
+
 void pia_bridge_poll(void)
 {
+    status_led_show(led_state());
     if (!g.started) return;
     if (g.restart_pending)
     {
@@ -1319,6 +1346,8 @@ void pia_bridge_poll(void)
     }
     if (g.union_connect && (g.state == BR_SCAN || g.state == BR_HOST)) start_union_join();
     int64_t now = now_ms();
+    /* Until a GBA uses the link, a 3DS's room may be what the player wants instead (vc_watch.h). */
+    const bool vc_watch = vc_watch_poll(g.state == BR_SCAN && !g.union_join && !g.have_room);
 
     switch (g.state)
     {
@@ -1366,6 +1395,12 @@ void pia_bridge_poll(void)
             ldn_session_scan(kChannels[g.channel_index]);
             g.channel_index = (g.channel_index + 1) % CHANNEL_COUNT;
             g.next_scan = now + 500;
+        }
+        else if (now >= g.next_scan && vc_watch)
+        {
+            ldn_session_scan(kVcChannels[g.vc_channel_index]);
+            g.vc_channel_index = (g.vc_channel_index + 1) % (int)(sizeof(kVcChannels) / sizeof(kVcChannels[0]));
+            g.next_scan = now + VC_HOP_MS;
         }
         return;
 

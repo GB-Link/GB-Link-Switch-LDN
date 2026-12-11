@@ -14,3 +14,16 @@ entries:
     transport_uart (default)
     board_mode (default)
     gbl_link (default)
+
+# The 3DS side's static data in one block too, between _vc_adapter_bss_start and _vc_adapter_bss_end. In the other modes it never
+# runs and the block is handed to the heap (vc_mode_lend_ram), which the Switch side's Wi-Fi and rooms need. The files those modes
+# use keep their data outside the block: the 3DS key store, and the link port with its GB-Link backend (the GB-Link Game Boy
+# mode's). The beacon check the Switch side uses (gbwrap_ds_room) keeps no data.
+[mapping:vc_adapter]
+archive: libvc_adapter.a
+entries:
+    * (default);
+        bss->dram0_bss SURROUND(vc_adapter_bss)
+    keys (default)
+    linkport (default)
+    gblink_port (default)

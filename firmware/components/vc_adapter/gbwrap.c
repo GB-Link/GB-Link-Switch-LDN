@@ -22,6 +22,7 @@
 #include "ccm_hw.h"
 #include "keys.h"
 #include "latency.h" /* diagnostic (to be removed) */
+#include "gblink_port.h" /* GB-Link merge */
 #include "linkport.h"
 #include "player1.h" /* GB-Link merge */
 #include "radio.h"
@@ -166,12 +167,34 @@ static uint32_t s_leave_start_ms;
 static bool s_leave_resent;
 static struct UDSWire s_wire;
 static unsigned s_exchanges;
-/* GB-Link merge: the board's own room (hosting_poll), with the leave handshake of a Gen 2 3DS that joined it. */
+/* GB-Link merge: the board's own room (hosting_poll), with the leave handshake of a Gen 2 3DS that joined it, and its looks at the
+   other channels while nobody joins (hosting_look). */
 static struct {
     bool on;
     uint32_t leave_ms;
     bool leave_resent;
+    uint32_t asked_ms;   /* a station last sent the room a frame of its own: a join under way */
+    bool looking;        /* the radio is away on another channel, the beacon held */
+    uint32_t look_ms;    /* when the last look began or ended */
+    unsigned look_index;
 } s_hosting;
+
+/* GB-Link merge: a room whose host turned the board away (refused its association, or let the join run out of time) is not tried again
+   for this long, so that the board does not keep at a room it cannot join instead of opening its own (room_watch_refusal). */
+#define ROOM_REFUSED_MS 20000
+static struct {
+    bool on;
+    uint8_t mac[6];
+    uint32_t ms;
+} s_refused;
+static bool s_room_trying;
+
+/* GB-Link merge: a room with no place left: as many nodes as it takes (two players linked in it), or new clients turned away (network
+   attribute bit 1, ctrulib's UDSNETATTR_DisableConnectClients). Its host goes on beaconing it. */
+static bool room_full(const struct UDSRoomHost *host)
+{
+    return (host->maxNodes && host->totalNodes >= host->maxNodes) || (host->attributes & 0x0002);
+}
 static void hosting_stop(void);
 /* GB-Link merge: the other end is another board (board_cable.h), not a 3DS: the cartridges are linked by the board cable, and the wire
  * stays down. A board's address is its own (begin_wrapper), locally administered, 02:47:42 ("GB") and three random bytes; a 3DS has
@@ -210,6 +233,17 @@ static void cable_end(const char *why);
 static bool board_address(const uint8_t *mac)
 {
     return mac[0] == 0x02 && mac[1] == 0x47 && mac[2] == 0x42;
+}
+
+/* GB-Link merge: a beacon of a 3DS's Virtual Console room, for the Switch bridge (gbwrap.h). */
+int gbwrap_ds_room(const uint8_t *frame, size_t length, uint32_t *network_id)
+{
+    struct UDSRoomHost host;
+    memset(&host, 0, sizeof(host));
+    if (length < 24 || !udsRoomParseBeacon(frame + 24, length - 24, &host) || board_address(frame + 10) || room_full(&host)) return 0;
+    const int gen = vc_generation(host.commId);
+    if (gen && network_id) *network_id = host.networkId;
+    return gen;
 }
 
 /* GB-Link merge: a 3DS's Virtual Console room has been heard (cart_first_role). */
@@ -473,6 +507,7 @@ static void air_rx(const uint8_t *event, size_t event_length)
         return;
     }
     if (s_hosting.on) { /* GB-Link merge: the board's own room takes the rest */
+        if (!memcmp(a1, s_mac, 6)) s_hosting.asked_ms = s_now;
         uds_host_receive(m, length);
         return;
     }
@@ -525,9 +560,14 @@ static void air_rx(const uint8_t *event, size_t event_length)
     ++s_air.dropped_other;
 }
 
+static void hosting_look(void);
+
 static void air_poll(void)
 {
-    if (s_hosting.on) return; /* GB-Link merge: the board's own room stays on its channel */
+    if (s_hosting.on) { /* GB-Link merge: the board's own room stays on its channel, but for short looks at the others */
+        hosting_look();
+        return;
+    }
     if (s_air.have_host) {
         if (s_now - s_air.last_host_frame_ms > HOST_SILENT_MS) {
             s_air.have_host = false; /* the host is gone: scan again */
@@ -669,9 +709,28 @@ static void room_receive(const uint8_t *datagram, size_t size)
 
 static bool hosting_poll(void);
 
+/* GB-Link merge: a join that went back to scanning without getting into the room (ROOM_REFUSED_MS). The board stops watching that host
+   and scans the channels again. */
+static void room_watch_refusal(void)
+{
+    const bool trying = s_room.state == UDS_ROOM_AUTH || s_room.state == UDS_ROOM_EAPOL;
+    if (s_room_trying && s_room.state == UDS_ROOM_SCAN && !s_session_active) {
+        memcpy(s_refused.mac, s_room.host.mac, 6);
+        s_refused.ms = s_now;
+        s_refused.on = true;
+        if (s_air.have_host && !memcmp(s_air.host.mac, s_room.host.mac, 6)) {
+            s_air.have_host = false;
+            radio_set_watch((const uint8_t[6]){0, 0, 0, 0, 0, 0});
+        }
+        logf_host("the room's host turned the board away; not tried again for %u s", ROOM_REFUSED_MS / 1000);
+    }
+    s_room_trying = trying;
+}
+
 static void joiner_poll(void)
 {
     udsRoomPoll(&s_room, s_now);
+    room_watch_refusal(); /* GB-Link merge */
     if (hosting_poll()) return; /* GB-Link merge: the board's own room instead */
     if (udsWireGeneration(&s_wire) == 2 && s_session_active && s_session->hostLeaving) {
         /* The host's game is leaving the room. Its VC waits about five seconds for its partner's end-of-session record and then
@@ -1040,8 +1099,13 @@ static bool port_watch_power(int64_t now_us)
  * nybble in wOtherPlayerLinkMode). So the board answers with the generation of the room it is about to join, and waits this long
  * for one, holding the answer back; the cartridge gives up after some fifteen seconds (Link_CheckCommunicationError). With no room
  * by then the answer is $61, and only a Gen 2 room is joined after it. A Gen 1 cartridge is answered $60 at once: its receptionists
- * take either. */
+ * take either. GB-Link merge: this long for a player 1 cartridge; a player 2 one waits until the board would host (HOST_WAIT_MIN_MS). */
 #define CART_FIRST_ROOM_WAIT_MS 10000
+/* GB-Link merge: a player 2 cartridge with no room of its generation this long after it told the generation gets the board's own room
+   (hosting_poll), and a Gen 2 one its answer then. The wait is drawn anew for each cartridge between the two, so that boards started
+   together seldom open rooms at once (one that hears another's room joins it), and is short, so that players meet soon. */
+#define HOST_WAIT_MIN_MS 2000
+#define HOST_WAIT_SPREAD_MS 4000
 /* After a session, a cartridge still waiting for a partner answers its sync or a byte in the D range; one that answers neither for
  * this long has left the Cable Club, and the wrapper starts over: the radio off until the cartridge is at a receptionist again. */
 #define CART_FIRST_LEFT_MS 2000
@@ -1071,6 +1135,7 @@ static struct {
     uint8_t player;   /* GB-Link merge: 0 until decided (cart_first_role), then 1 (the cartridge clocks the link) or 2 (the board does) */
     uint32_t offer_ms; /* GB-Link merge: when its first offer was heard */
     uint8_t p1_answer; /* GB-Link merge: what the link port answers a player 1 cartridge with (cart_first_player1) */
+    uint32_t host_wait_ms; /* GB-Link merge: HOST_WAIT_MIN_MS and the random part */
 } s_cf;
 
 static uint8_t cart_first_gen_of(uint8_t answer)
@@ -1095,6 +1160,8 @@ static bool cart_first_accept(void *context, const struct UDSRoomHost *host)
     (void)context;
     const int gen = vc_generation(host->commId);
     if (!gen || !s_cf.gen) return false;
+    if (room_full(host)) return false; /* GB-Link merge */
+    if (s_refused.on && !memcmp(s_refused.mac, host->mac, 6) && s_now - s_refused.ms < ROOM_REFUSED_MS) return false; /* GB-Link merge */
     if (gen != s_cf.gen && s_now - s_cf.gen_ms < CART_FIRST_OTHER_GEN_MS) return false;
     const bool board = board_address(host->mac);
     if (board) {
@@ -1106,8 +1173,10 @@ static bool cart_first_accept(void *context, const struct UDSRoomHost *host)
         if (s_cf.player == 1) return false;
     }
     /* A 3DS that hosts has its game be player 2: so is a cartridge that came to its receptionist before the room was there, and two
-       players 2 battle out of step. Such a cartridge joins the 3DS for a trade; for a battle the board hosts, and the 3DS joins. */
-    const bool allowed = board || s_cf.player != 2 || cart_first_trade();
+       players 2 battle out of step. Such a cartridge joins the 3DS for a trade; for a battle the board hosts, and the 3DS joins. Behind a
+       GB-Link the cartridge is always player 2 (gblink_port.h) and the board is there only for a 3DS's room it heard, so it joins for a
+       battle too, out of step only on a speed tie. */
+    const bool allowed = board || s_cf.player != 2 || cart_first_trade() || gblink_port_used(); /* GB-Link merge: gblink_port_used */
     if (s_cf.gen == 1) return allowed;
     if (!s_cf.answer) {
         s_cf.answer = gen == 1 ? 0x60 : 0x61;
@@ -1165,7 +1234,7 @@ static void cart_first_clock(void)
             s_cf.left = true;
             logf_host("cartridge: it has left the Cable Club; waiting for it at a receptionist again, the radio off");
         }
-        if (!s_cf.answer && s_now - s_cf.gen_ms >= CART_FIRST_ROOM_WAIT_MS) {
+        if (!s_cf.answer && s_now - s_cf.gen_ms >= s_cf.host_wait_ms) { /* GB-Link merge: host_wait_ms */
             s_cf.answer = 0x61;
             logf_host("cartridge: no room yet; its sync is answered 61 (the Trade Center, the Colosseum), only Gen 2 rooms now");
         }
@@ -1190,9 +1259,11 @@ static void cart_first_clock(void)
     s_cf.gen = reply == 0x61 ? 2 : 1;
     s_cf.gen_ms = s_now;
     s_cf.seen_ms = s_now;
+    s_cf.host_wait_ms = HOST_WAIT_MIN_MS + esp_random() % HOST_WAIT_SPREAD_MS; /* GB-Link merge */
     if (s_cf.gen == 1) s_cf.answer = 0x60;
     udsWireSetGeneration(&s_wire, s_cf.gen);
-    logf_host("cartridge: Gen %u (its sync %02X); looking for a room", s_cf.gen, reply);
+    logf_host("cartridge: Gen %u (its sync %02X); looking for a room, the board's own after %lu ms", s_cf.gen, reply,
+              (unsigned long)s_cf.host_wait_ms);
 }
 
 /* A session is up, and the cartridge passed its "Please wait" with the board long before: the wire gets the handshake, the zero byte
@@ -1372,7 +1443,7 @@ static void cable_end(const char *why)
     s_cf.left = true;
 }
 
-/* GB-Link merge: the board's own room. A cartridge that has waited CART_FIRST_ROOM_WAIT_MS at its receptionist with no room of its
+/* GB-Link merge: the board's own room. A cartridge that has waited s_cf.host_wait_ms at its receptionist with no room of its
    generation gets one: the board hosts a Virtual Console room on channel 6 under its own name, as a retail 3DS hosts (uds_host.h),
    and a 3DS joins it with Join in the Virtual Console's link menu, or another board does (board_cable.h). A Gen 1 cartridge's room
    is Red's (English). A Gen 2 game chooses its room at the receptionist, and a Gen 2 Virtual Console host announces the Trade Center
@@ -1463,6 +1534,7 @@ static void hosting_start(void)
     uds_host_start(&network, &hooks);
     if (!uds_host_running()) return;
     s_hosting.on = true;
+    s_hosting.look_ms = s_now;
     udsCableSetFirstUnit(&s_wire.cable, HOST_FIRST_UNIT);
     logf_host("cartridge: no room found; the board hosts a Gen %u room%s", gen,
               gen == 1 ? "" : s_cf.menu == GEN2_COLOSSEUM ? " (the Colosseum)" : " (the Trade Center)");
@@ -1472,10 +1544,45 @@ static void hosting_stop(void)
 {
     if (!s_hosting.on) return;
     uds_host_stop();
+    radio_hold_beacon(false);
     memset(&s_hosting, 0, sizeof(s_hosting));
     s_session_active = false;
     udsCableSetFirstUnit(&s_wire.cable, UDS_CABLE_FIRST_UNIT);
     s_air.last_hop_ms = s_now;
+}
+
+/* GB-Link merge: a 3DS that hosts on channel 1 or 11 is not heard on the board's own (HOST_CHANNEL), and while both host neither
+   finds the other. So while its room waits and no station is joining it, the board looks at the other two channels in turn, its
+   beacon held: HOST_LOOK_MS takes in a beacon (one every 100 TU). A room it would join, heard there, is joined (air_choose_host
+   closes the board's own); the others' joins wait out a look on their resends. */
+#define HOST_LOOK_EVERY_MS 1500
+#define HOST_LOOK_MS 120
+#define HOST_JOIN_QUIET_MS 3000
+
+static void hosting_look(void)
+{
+    static const uint8_t kOthers[2] = {1, 11};
+    if (s_hosting.looking) {
+        if (s_now - s_hosting.look_ms < HOST_LOOK_MS) return;
+        s_hosting.looking = false;
+        s_hosting.look_ms = s_now;
+        if (radio_set_channel(HOST_CHANNEL) == ESP_OK) s_air.channel = HOST_CHANNEL;
+        radio_hold_beacon(false);
+        return;
+    }
+    if (s_session_active || s_room.state != UDS_ROOM_SCAN || s_now - s_hosting.asked_ms < HOST_JOIN_QUIET_MS ||
+        s_now - s_hosting.look_ms < HOST_LOOK_EVERY_MS) {
+        return;
+    }
+    s_hosting.look_index ^= 1;
+    radio_hold_beacon(true);
+    if (radio_set_channel(kOthers[s_hosting.look_index]) != ESP_OK) {
+        radio_hold_beacon(false);
+        return;
+    }
+    s_air.channel = kOthers[s_hosting.look_index];
+    s_hosting.looking = true;
+    s_hosting.look_ms = s_now;
 }
 
 /* Starts the board's own room when the cartridge has waited long enough, then runs its session. True while the board hosts. */
@@ -1484,7 +1591,7 @@ static bool hosting_poll(void)
     if (!s_hosting.on) {
         if (!s_cf.on || !s_cf.radio || s_cf.linked || !s_cf.gen || !s_cf.answer || (s_cf.gen == 2 && !s_cf.menu)) return false;
         if (s_cf.player == 1) return false; /* GB-Link merge: player 1 only joins a 3DS (CART_FIRST_ROLE_MS) */
-        if (s_room.state != UDS_ROOM_SCAN || s_session_active || s_now - s_cf.gen_ms < CART_FIRST_ROOM_WAIT_MS) return false;
+        if (s_room.state != UDS_ROOM_SCAN || s_session_active || s_now - s_cf.gen_ms < s_cf.host_wait_ms) return false;
         hosting_start();
         return s_hosting.on;
     }
@@ -1962,6 +2069,8 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     s_session_active = false;
     s_board_partner = false; /* GB-Link merge */
     s_role_scan = false;     /* GB-Link merge */
+    s_room_trying = false;   /* GB-Link merge */
+    memset(&s_refused, 0, sizeof(s_refused)); /* GB-Link merge */
     s_leave_start_ms = 0;
     s_leave_resent = false;
     udsWireInit(&s_wire, &(struct UDSUnitPort){
@@ -1993,6 +2102,9 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     const char *where = s_front != FRONT_PICO          ? ""
                         : s_pico_at == PICO_AT_PORT ? ", on this board's link port: this board drives the clock"
                                                     : ", behind a Pico: this board drives the clock";
+    if (s_front == FRONT_PICO && s_pico_at == PICO_AT_PORT && gblink_port_used()) { /* GB-Link merge */
+        where = ", behind the GB-Link on the UART: this board drives the clock";
+    }
     if (game == &kCartridge) {
         logf_host("wrapper started for a cartridge whose generation its first sync will tell%s", where);
     } else {
@@ -2001,8 +2113,9 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     return ESP_OK;
 }
 
-/* GB_START {flags:u8 (bit 0: send the wrapper's log, bit 1: Pico, bit 2: detect the generation, bit 3: the link port), title[16] (the
- * cartridge header's, 0x134), name[20] (UTF-16LE, 10 words)}. A wrapper the board started on its own gives way. */
+/* GB_START {flags:u8 (bit 0: send the wrapper's log, bit 1: Pico, bit 2: detect the generation, bit 3: the link port, bit 4: a
+ * self-paced host), title[16] (the cartridge header's, 0x134), name[20] (UTF-16LE, 10 words)}. A wrapper the board started on its own
+ * gives way. */
 static int32_t start_wrapper(const struct request *request)
 {
     stop_wrapper();
@@ -2032,7 +2145,10 @@ static int32_t start_wrapper(const struct request *request)
     }
     s_host_claimed = true;
     memset(&s_cf, 0, sizeof(s_cf)); /* GB-Link merge: a host's wrapper starts as before */
-    return begin_wrapper(game, true, flags & UDS_GB_START_LOG, pico, port ? PICO_AT_PORT : PICO_AT_HOST, name);
+    const int32_t started = begin_wrapper(game, true, flags & UDS_GB_START_LOG, pico, port ? PICO_AT_PORT : PICO_AT_HOST, name);
+    /* GB-Link merge: a host that clocks at its own pace, as a cartridge does (a page's trade engine), gets the wire's rules for one */
+    if (started == ESP_OK && !pico && (flags & UDS_GB_START_SELF_PACED)) udsWireSetMaster(&s_wire, true);
+    return started;
 }
 
 /* A Game Boy is on the link port, with no host: the wrapper runs on its own, for a cartridge whose generation its first sync will tell.
@@ -2041,6 +2157,7 @@ static int32_t start_standalone(void)
 {
     memset(&s_cf, 0, sizeof(s_cf)); /* GB-Link merge: it waits for the cartridge (cart_first_clock) */
     s_cf.on = true;
+    if (gblink_port_used()) s_cf.player = 2; /* GB-Link merge: behind a GB-Link the board clocks the cartridge (gblink_port.h) */
     return begin_wrapper(&kCartridge, false, false, true, PICO_AT_PORT, kStandaloneName);
 }
 
@@ -2078,6 +2195,17 @@ static void transfer(const struct request *request)
     s_send(UDS_EVT_GB_REPLY, request->seq, payload, sizeof(payload));
 }
 
+/* GB-Link merge: GB_PEEK {high:u8, flags:u8}: the 3DS's next unit, between the phases of a self-paced host (udsWirePeek). */
+static void peek(const struct request *request)
+{
+    uint8_t payload[2] = {UDS_WIRE_PEEK_BUSY, 0};
+    if (s_active && s_front == FRONT_XFER && request->length >= 2) {
+        service();
+        payload[0] = (uint8_t)udsWirePeek(&s_wire, request->data[0], request->data[1] & UDS_GB_PEEK_ANSWER, &payload[1]);
+    }
+    s_send(UDS_EVT_GB_PEEK, request->seq, payload, sizeof(payload));
+}
+
 static void handle(const struct request *request)
 {
     switch (request->type) {
@@ -2086,6 +2214,9 @@ static void handle(const struct request *request)
         break;
     case UDS_CMD_GB_XFER:
         transfer(request);
+        break;
+    case UDS_CMD_GB_PEEK: /* GB-Link merge */
+        peek(request);
         break;
     case UDS_CMD_GB_PICO:
         pico_receive(request);

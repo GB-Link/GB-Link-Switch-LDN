@@ -18,6 +18,7 @@ to get a real cartridge trading with a 3DS: `firmware/esp32-uds-bridge/main/` at
 | `uds_host.c`, `uds_host.h` | GB-Link's own: the board hosts a room for a 3DS to join |
 | `board_cable.c`, `board_cable.h` | GB-Link's own: two boards link their cartridges as a cable would |
 | `player1.c`, `player1.h` | GB-Link's own: the cartridge as the first player, clocking the link itself |
+| `gblink_port.c`, `gblink_port.h` | GB-Link's own: the link port of a GB-Link, with the board in its expansion port |
 
 The board's own start-up, console and mode choice are `common/vc_mode.c`, in place of
 VC-Adapter's `main.c`.
@@ -43,26 +44,42 @@ copied over again with the changes carried across:
   French, Spanish and Italian titles are joined. It also answers "Please wait" itself, so the
   cartridge never gives up waiting: Gen 1 shows its link menu and Gen 2 stays at "Please
   wait" until the 3DS has joined. A Gen 2 game is answered as the generation of the room
-  it joins, which decides between the Time Capsule and the other two rooms; with no room
-  after about ten seconds it is answered as Gen 2. Once the cartridge leaves the Cable Club
-  the board waits for it again with the radio off. When no room has turned up after about ten
-  seconds, the board hosts one itself, a Gen 1 game's as Red and a Gen 2 game's as Gold, and
+  it joins, which decides between the Time Capsule and the other two rooms. Once the cartridge
+  leaves the Cable Club the board waits for it again with the radio off. When no room has
+  turned up after a wait drawn at random between two and six seconds, the board answers a Gen 2
+  game as Gen 2 and hosts a room itself, a Gen 1 game's as Red and a Gen 2 game's as Gold, and
   the 3DS joins it with Join in its link menu. Three stages are added for this, and the name
-  the 3DS shows is `GBLink`. Two boards find each other the same way, one hosting and the other
-  joining, and then pass their cartridges' bytes to each other as a link cable would
-  (`board_cable.c`). When both are already hosting, the one with the lower address joins the
-  other's room. A 3DS's room is always joined.
+  the 3DS shows is `GBLink`. While nobody joins, the board looks at the other two channels for a
+  moment every second and a half, its beacon held, and joins a room it hears there instead,
+  such as a 3DS's that is hosting at the same time. Rooms that are full (two players linked in
+  them) are passed over, and so for a while is a room whose host turned the board away. Two
+  boards find each other the same way, one hosting and the other joining, and then pass their
+  cartridges' bytes to each other as a link cable would (`board_cable.c`). When both are already
+  hosting, the one with the lower address joins the other's room. A 3DS's room is always joined.
+  `gbwrap_ds_room` tells whether a beacon is a 3DS's Virtual Console room, for the board's
+  Nintendo Switch mode, which listens for one while it waits for a GBA. Behind a GB-Link, where
+  the cartridge is always the second player, it joins a 3DS's room for a battle as well as for a
+  trade.
   When a 3DS's room is on the air as the cartridge reaches the receptionist, the board makes
   the cartridge the first player, as a 3DS that joins a room is, and the 3DS hosting is the
   second. Link battles need one of each: both games then use the first player's random
   numbers. The cartridge clocks the link itself from then on (`player1.c`).
-- `linkport.c`, `linkport.h`: the board can also answer a byte the cartridge clocks itself.
+- `linkport.c`, `linkport.h`: the board can also answer a byte the cartridge clocks itself, and
+  can take a port with no power on pin 1 as one with a Game Boy on it
+  (`linkport_assume_power`), for a 3DS mode started because a 3DS's room was heard.
   A cartridge at a Cable Club receptionist offers itself as the first player once a frame, and
   answering that offer makes it the second player, which the board's own clock alone could
   not always do. Answering it the other way makes it the first player, and the board then
   answers every byte of the session as the second player would.
+  With the board in a GB-Link's expansion port, the link port is the GB-Link's
+  (`gblink_port.c`): the board answers the cartridge's offer through the GB-Link's passive
+  mode and then clocks it through its active mode, so the cartridge is always the second
+  player there.
 - `gbwrap/uds-room.c` and its header: a room can be given a function that decides which
-  beacons it joins, and it is told who sent the beacon.
+  beacons it joins, and it is told who sent the beacon, how many nodes the network has and
+  takes, and its attributes.
+- `radio.c`, `radio.h`: the beacon can be held back while the board hosting looks at another
+  channel.
 - `gbwrap/uds-session.c` and its header: the session can also be the host's side.
 - `gbwrap/uds-cable.c` and its header: the first unit can be the host's `EF` instead of `00`.
   For a cartridge that is the first player, a sync's zero bytes go out as `fd`, and a sync

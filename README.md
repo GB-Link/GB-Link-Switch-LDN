@@ -23,6 +23,10 @@ Game Boy Advance, from a game played in your browser, or from your PC.
   the Physical/Special split, the Pocket Casino and more). You need only the ESP32 board.
 - **Save backup and restore.** The same Mystery Gift link copies the Switch's FireRed or
   LeafGreen save to the page as a `.sav` file, or writes a `.sav` back.
+- **3DS Virtual Console.** An ESP32-C6 board with this firmware also links Red, Blue,
+  Yellow, Gold, Silver and Crystal on a 3DS: trades and battles with players online, the
+  trade pool, or a game played in your browser. Press *Connect 3DS* on
+  https://pokemon.gblink.io.
 
 Everything is set up and played from **<https://switch.gblink.io>**.
 
@@ -115,6 +119,11 @@ GB-Link, if there is one) from a USB charger, a power bank or the Switch's own U
 and play. The board works out by itself which of the two setups it is in. Ruby and
 Sapphire need the web page, so they are not played standalone.
 
+On an ESP32-C6 the green status LED (on a XIAO ESP32-S3 or ESP32-C5, its user LED) shows how
+linking goes: it blinks while your GBA leads a group or looks for one to join, stays lit for
+three seconds once the GBA and the Switch are linked, and is off the rest of the time to save
+power.
+
 #### With a GB-Link USB V2
 
 Plug a Seeed Studio XIAO ESP32-C6 or ESP32-S3 into the GB-Link USB V2's expansion port.
@@ -130,6 +139,21 @@ before the GB-Link: a computer may not see a board that the GB-Link already powe
 Other ESP32 boards connect to the GB-Link with three wires: the board's D9 to the
 GB-Link's GP9, D8 to GP8, and ground to ground (TX2 and RX2 on an original ESP32). The
 page's Play step shows the pins for your board and checks the wiring.
+
+With an ESP32-C6 that has the 3DS key, the GB-Link also links Red, Blue, Yellow, Gold,
+Silver and Crystal on a Game Boy or Game Boy Color with the Virtual Console release on a
+3DS, with no computer. Until a GBA game uses the GB-Link, the board also listens for a 3DS:
+
+1. Link the Game Boy to the GB-Link and power both.
+2. On the 3DS, open a room in the Cable Club. The board hears it and switches to the 3DS.
+3. On the Game Boy, talk to the Cable Club receptionist and pick a room. The board joins
+   the 3DS's room, for a trade or a battle. In a battle, a turn where both Pokémon are
+   equally fast can put the two games out of step.
+
+The board goes back to the Switch by itself when no Game Boy has come to a receptionist
+within two minutes, or a minute after the Game Boy has left the Cable Club. It does not
+switch for the same 3DS room twice until it is powered off and on again, so a 3DS left in
+its room does not keep a GBA game from the Switch.
 
 #### With only an ESP32 board
 

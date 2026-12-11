@@ -32,6 +32,7 @@
 #include "ldn_wire.h"
 #include "gba_vcc.h"
 #include "vc_mode.h"
+#include "vc_watch.h"
 #include "board_mode.h"
 #include "esp_system.h"
 #include "gbl_link.h"
@@ -236,6 +237,7 @@ static void promiscuous_rx(void *buffer, wifi_promiscuous_pkt_type_t type)
     if (type != WIFI_PKT_MGMT) return;
     if (length >= 16) antenna_note(frame + 10, packet->rx_ctrl.rssi);
     remember_association(frame, length);
+    if (length >= 28) vc_watch_frame(frame, length - 4);
 
     /* Management type 0, action subtype 13, little-endian frame control. */
     /* sig_len includes the 4-byte FCS. */
@@ -735,6 +737,7 @@ void app_main(void)
     if (!vc_mode_supported() || mode == BOARD_MODE_WA) mode = BOARD_MODE_LDN;
     board_mode_set_current(mode);
     if (mode == BOARD_MODE_UDS) vc_mode_run();
+    vc_mode_lend_ram();
     if (mode == BOARD_MODE_GB) { gba_vcc_stop(); gbl_mode_boot(); }
     esp_chip_info_t chip;
     esp_chip_info(&chip);
