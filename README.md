@@ -23,10 +23,10 @@ Game Boy Advance, from a game played in your browser, or from your PC.
   the Physical/Special split, the Pocket Casino and more). You need only the ESP32 board.
 - **Save backup and restore.** The same Mystery Gift link copies the Switch's FireRed or
   LeafGreen save to the page as a `.sav` file, or writes a `.sav` back.
-- **3DS Virtual Console.** An ESP32-C6 board with this firmware also links Red, Blue,
-  Yellow, Gold, Silver and Crystal on a 3DS: trades and battles with players online, the
-  trade pool, or a game played in your browser. Press *Connect 3DS* on
-  https://pokemon.gblink.io.
+- **3DS Virtual Console.** A board with this firmware also links Red, Blue,
+  Yellow, Gold, Silver and Crystal on a 3DS: with a Game Boy, a game played in your
+  browser, the trade pool, or players online at https://pokemon.gblink.io. Pick *3DS* at
+  the top of the page; see *3DS Virtual Console* below.
 
 Everything is set up and played from **<https://switch.gblink.io>**.
 
@@ -140,15 +140,17 @@ Other ESP32 boards connect to the GB-Link with three wires: the board's D9 to th
 GB-Link's GP9, D8 to GP8, and ground to ground (TX2 and RX2 on an original ESP32). The
 page's Play step shows the pins for your board and checks the wiring.
 
-With an ESP32-C6 that has the 3DS key, the GB-Link also links Red, Blue, Yellow, Gold,
+With the 3DS key on the board, the GB-Link also links Red, Blue, Yellow, Gold,
 Silver and Crystal on a Game Boy or Game Boy Color with the Virtual Console release on a
 3DS, with no computer. Until a GBA game uses the GB-Link, the board also listens for a 3DS:
 
 1. Link the Game Boy to the GB-Link and power both.
 2. On the 3DS, open a room in the Cable Club. The board hears it and switches to the 3DS.
 3. On the Game Boy, talk to the Cable Club receptionist and pick a room. The board joins
-   the 3DS's room, for a trade or a battle. In a battle, a turn where both Pokémon are
-   equally fast can put the two games out of step.
+   the 3DS's room, for a trade or a battle, and the Game Boy plays Player 1. If the 3DS's
+   room was not on the air while the Game Boy talked to the receptionist, the Game Boy
+   plays Player 2, and in a battle a turn where both Pokémon are equally fast can put the
+   two games out of step.
 
 The board goes back to the Switch by itself when no Game Boy has come to a receptionist
 within two minutes, or a minute after the Game Boy has left the Cable Club. It does not
@@ -272,6 +274,54 @@ friend would, through FRIEND. The cards work the same either way.
 The GB-Link Team's cards are built for the Switch's FireRed and LeafGreen in English,
 French, German, Italian and Spanish; see [`cards/`](cards/README.md).
 
+## 3DS Virtual Console
+
+Pick *3DS* at the top of the page, or open https://switch.gblink.io/#vc-gb. The ESP32
+board links the 3DS's Virtual Console releases of Pokémon Red, Blue, Yellow, Gold, Silver
+and Crystal with:
+
+- **Game Boy:** a Game Boy or Game Boy Color. *Through this computer*: the Game Boy on a
+  GB-Link, the GB-Link and the board both on USB, and the page in between; the 3DS's room
+  tells the page whether Red, Blue and Yellow or Gold, Silver and Crystal link, and in Gold,
+  Silver and Crystal whether they trade or battle. In Red, Blue and Yellow the first player
+  to pick at the Cable Club menu decides for both. *Standalone*:
+  through a GB-Link USB V2 or a link cable wired to the board, with no computer while you
+  play; see *With a GB-Link USB V2* above.
+- **Play in this browser:** a game played in the page, from a ROM dumped from your own
+  cartridge, with its `.sav` if you have one. The game and its save stay in your browser.
+- **Trade from this page:** the trade pool, which picks the Pokémon you get.
+- **Online:** a player at https://pokemon.gblink.io, on a Game Boy, in an emulator or on
+  another 3DS. Agree on a room code, and pick the same game generation and Trade or
+  Battle.
+
+The board needs the 3DS key. The 3DS's local wireless is encrypted with a key from the
+console, and the Azahar emulator carries it. Connect the board in step 1 and press *Get
+default Azahar key*: the page reads the key Azahar is built with from its source on GitHub
+(https://github.com/azahar-emu/azahar) and sends only that key to the board over USB.
+Without access to GitHub, drop a file from Azahar on the page instead: its program
+(`azahar.exe`, the AppImage, `Azahar.app`), a `.zip` or `.apk` from
+https://github.com/azahar-emu/azahar/releases (not the installer), or an `aes_keys.txt`
+or Azahar's `keys.txt` with a `slot0x2DKeyN` line. The file is read in the page; nothing
+is uploaded.
+
+For *Through this computer* and the other three tabs, press *Start*: the board restarts in
+its 3DS mode, which takes a few seconds. Then, on the 3DS, talk to the Cable Club
+receptionist and pick the Trade Center or the Colosseum; through this computer, do the
+same on the Game Boy, and pick each game's language on the page if they differ. In Red,
+Blue and Yellow both consoles show the Cable Club menu: the first player to pick the Trade
+Center, the Colosseum or Cancel decides, and the other console follows by itself. If both
+players pick different rooms at the same moment, the page says so: restart the game on
+both consoles and start again. Trades and
+battles that the page carries are buffered: when a game first shows a ghost trade, pick
+CANCEL; in a ghost battle, pick any action. CANCEL in the trade menu always takes you out
+of it. When the other player cancels, the page says so: pick CANCEL too, then sit at the
+table again to trade.
+
+In battles the 3DS plays Player 2. A Game Boy on a GB-Link with firmware 3.0 or newer plays
+Player 1, through this computer or online. When both games play Player 2 (two 3DSs, or a
+GB-Link with older firmware), a turn where both Pokémon are exactly as fast can put the
+two games out of step.
+
 ## Repository layout
 
 | Directory | Contents |
@@ -298,13 +348,17 @@ The Mystery Gift cards and their link code come from
 [gblink-wondercards](https://github.com/GB-Link/gblink-wondercards); the Pocket Casino card
 is by RAF. The Switch's side of Mystery Gift, the FRIEND path and its timing follow
 Decryptu's [pokeldn](https://github.com/Decryptu/pokeldn). The page's emulator is
-[mGBA](https://mgba.io).
+[mGBA](https://mgba.io). The 3DS side's trades, battles and Game Boy emulator come from
+gb-pokemon-web (https://github.com/GB-Link/gb-pokemon-web), Starlark's web port of
+Lorenzooone's PokemonGB_Online_Trades_and_Battles
+(https://github.com/Lorenzooone/PokemonGB_Online_Trades_and_Battles).
 
 ## Licence
 
 AGPL-3.0, see `LICENSE`. The LDN protocol components are GPL-3.0
 (`licenses/LDN-GPL-3.0.txt`), and so are `cards/` and the Mystery Gift code in `web/js/gift/`,
-which come from gblink-wondercards. The web client bundles
+which come from gblink-wondercards, and the 3DS side's code and data in `web/src/` and
+`web/data/`, which come from gb-pokemon-web. The web client bundles
 [esptool-js](https://github.com/espressif/esptool-js) (Apache-2.0),
 [picoflash](https://github.com/picoflash/picoflash) (MIT) and
 [mGBA](https://mgba.io) (MPL-2.0, `web/emulator/LICENSE-mGBA.txt`). `local`, `prod.keys`,

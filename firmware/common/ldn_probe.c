@@ -737,7 +737,7 @@ void app_main(void)
     if (!vc_mode_supported() || mode == BOARD_MODE_WA) mode = BOARD_MODE_LDN;
     board_mode_set_current(mode);
     if (mode == BOARD_MODE_UDS) vc_mode_run();
-    vc_mode_lend_ram();
+    pia_bridge_set_state(vc_mode_lend_ram(pia_bridge_state_size()));
     if (mode == BOARD_MODE_GB) { gba_vcc_stop(); gbl_mode_boot(); }
     esp_chip_info_t chip;
     esp_chip_info(&chip);

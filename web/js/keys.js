@@ -25,7 +25,8 @@ export function parseProdKeys(text) {
     return { keys: found, missing, malformed };
 }
 
-// "LDN_KEYS kek=1 gen=1 master00=1 master12=1 protocol1=1 protocol3=1" -> flags
+// "LDN_KEYS kek=1 gen=1 master00=1 master12=1 protocol1=1 protocol3=1 slot0x2DKeyN=1" -> flags.
+// complete: the Switch's keys; slot0x2DKeyN: the 3DS key.
 export function parseKeyStatus(line) {
     const flags = {};
     for (const part of line.split(/\s+/).slice(1)) {

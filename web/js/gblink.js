@@ -31,6 +31,7 @@ class GbLinkBase extends EventTarget {
         super();
         this.onBytes = null;       // (Uint8Array) => void, GB-Link frames from the adapter
         this.onFrame = null;       // (channel, payload) => void, every frame; the cable mode reads these
+        this.onGameBytes = null;   // (payload) => void: in the Game Boy link mode the data channel is the Game Boy's, all of it here
         this.waiters = [];         // requests awaiting a data-channel reply
         this.resets = [];          // { at, count } samples, last 10 s
         this.resetLoop = false;
@@ -76,6 +77,7 @@ class GbLinkBase extends EventTarget {
     deliver(channel, payload) {
         this.onFrame?.(channel, payload);
         if (channel !== GB_CHANNEL.DATA || payload.length === 0) return;
+        if (this.onGameBytes) { this.onGameBytes(payload); return; }
         // Wireless-mode status, 2x/s: 0x1d carries the game's adapter-reset count (8-bit,
         // wrapping), 0x0e the adapter's start-up stage.
         if (payload[0] === 0x1d && payload.length === 25) { this.noteResets(payload[14]); return; }

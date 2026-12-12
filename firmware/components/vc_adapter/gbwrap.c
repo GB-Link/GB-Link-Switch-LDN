@@ -83,6 +83,26 @@ static int vc_generation(uint32_t comm_id)
     return 0;
 }
 
+/* GB-Link merge: the generation of any Pokemon Virtual Console title's network (PokeUDS games/vc.py): Red, Green, Blue and Yellow
+ * are 0x170C to 0x171E, Gold, Silver and Crystal 0x1723 to 0x1736. A self-paced host that leaves the generation to the board
+ * (GB_START's DETECT) gets the one of the room the board joins. Unlike vc_generation, the Japanese and Korean titles count: such a
+ * host's trade code lays out each language's blocks. */
+static int room_generation(uint32_t comm_id)
+{
+    if ((comm_id & 0xFF0000FFu) != 0x00000010u) return 0;
+    const uint32_t title = (comm_id >> 8) & 0xFFFF;
+    if (title >= 0x170C && title <= 0x171E) return 1;
+    if (title >= 0x1723 && title <= 0x1736) return 2;
+    return 0;
+}
+
+/* GB-Link merge: the rooms such a host joins: those whose generation is known. */
+static bool room_detect_accept(void *context, const struct UDSRoomHost *host)
+{
+    (void)context;
+    return room_generation(host->commId) != 0;
+}
+
 /* The air, as mGBA's uds-air-radio.c. */
 #define HOP_MS 400
 #define HOST_SILENT_MS 6000
@@ -324,7 +344,7 @@ static struct {
     uint8_t rx[PICO_MAX_PAYLOAD];
 } s_pico;
 
-static uint8_t s_reported[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+static uint8_t s_reported[9]; /* GB-Link merge: + the joined room's comm id */
 static uint32_t s_last_stats_ms;
 
 /* The screen's copy (gbwrap_get_status), written by the wrapper task. */
@@ -682,6 +702,11 @@ static void room_pia(void *context, const uint8_t *payload, size_t size)
 static void room_joined(void *context, const struct UDSRoomHost *host)
 {
     (void)context;
+    if (s_front == FRONT_XFER && !udsWireGeneration(&s_wire)) { /* GB-Link merge: a host that left the generation to the room */
+        const int gen = room_generation(host->commId);
+        udsWireSetGeneration(&s_wire, gen);
+        logf_host("the 3DS's room is a Gen %d game's", gen);
+    }
     struct UDSSessionConfig config;
     memset(&config, 0, sizeof(config));
     /* The Pia connection id is random per session (2..255). The setup sequence values count from the low 32 bits of the 3DS
@@ -1174,8 +1199,8 @@ static bool cart_first_accept(void *context, const struct UDSRoomHost *host)
     }
     /* A 3DS that hosts has its game be player 2: so is a cartridge that came to its receptionist before the room was there, and two
        players 2 battle out of step. Such a cartridge joins the 3DS for a trade; for a battle the board hosts, and the 3DS joins. Behind a
-       GB-Link the cartridge is always player 2 (gblink_port.h) and the board is there only for a 3DS's room it heard, so it joins for a
-       battle too, out of step only on a speed tie. */
+       GB-Link the board is there only for a 3DS's room it heard, so a player 2 cartridge joins for a battle too, out of step only on a
+       speed tie. */
     const bool allowed = board || s_cf.player != 2 || cart_first_trade() || gblink_port_used(); /* GB-Link merge: gblink_port_used */
     if (s_cf.gen == 1) return allowed;
     if (!s_cf.answer) {
@@ -1378,7 +1403,7 @@ static void cart_first_player1(uint8_t in, bool taken)
    cartridge from it (player1.h). */
 static void player1_begin(void)
 {
-    linkport_answer(-1);
+    if (!gblink_port_used()) linkport_answer(-1); /* behind a GB-Link the player-1 task takes the answers over as they are */
     player1_set_ready(true);
     player1_start(&s_wire, cart_first_sync_byte(), s_start_ms);
     s_cf.linked = true;
@@ -1842,8 +1867,12 @@ static void report_state(void)
 {
     publish_status(true);
     if (!s_host) return; /* on its own the board has nobody to tell (a write with no host reading would hold the task) */
-    uint8_t state[5] = {(uint8_t)s_room.state, s_session_active ? (uint8_t)s_session->state : 0xFF, (uint8_t)s_wire.phase,
-                        (uint8_t)udsWireGeneration(&s_wire), s_air.channel};
+    /* GB-Link merge: the room's comm id, which tells its game's generation and language, and for Gen 2 the Trade Center or the
+       Colosseum (hosting_start) */
+    const uint32_t comm_id = s_air.have_host ? s_air.host.comm_id : 0;
+    uint8_t state[9] = {(uint8_t)s_room.state, s_session_active ? (uint8_t)s_session->state : 0xFF, (uint8_t)s_wire.phase,
+                        (uint8_t)udsWireGeneration(&s_wire), s_air.channel, (uint8_t)comm_id, (uint8_t)(comm_id >> 8),
+                        (uint8_t)(comm_id >> 16), (uint8_t)(comm_id >> 24)};
     if (memcmp(state, s_reported, sizeof(state))) {
         memcpy(s_reported, state, sizeof(state));
         s_send(UDS_EVT_GB_STATE, 0, state, sizeof(state));
@@ -2065,6 +2094,7 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     s_room.wantCommId = COMM_ID;
     s_room.wantCommMask = COMM_MASK;
     if (s_cf.on) s_room.accept = cart_first_accept; /* GB-Link merge */
+    else if (!pico && game == &kCartridge) s_room.accept = room_detect_accept; /* GB-Link merge */
     memset(s_session, 0, sizeof(*s_session));
     s_session_active = false;
     s_board_partner = false; /* GB-Link merge */
@@ -2103,9 +2133,11 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
                         : s_pico_at == PICO_AT_PORT ? ", on this board's link port: this board drives the clock"
                                                     : ", behind a Pico: this board drives the clock";
     if (s_front == FRONT_PICO && s_pico_at == PICO_AT_PORT && gblink_port_used()) { /* GB-Link merge */
-        where = ", behind the GB-Link on the UART: this board drives the clock";
+        where = ", behind the GB-Link on the UART";
     }
-    if (game == &kCartridge) {
+    if (game == &kCartridge && !pico) { /* GB-Link merge */
+        logf_host("wrapper started for a host that takes the generation of the 3DS's room");
+    } else if (game == &kCartridge) {
         logf_host("wrapper started for a cartridge whose generation its first sync will tell%s", where);
     } else {
         logf_host("wrapper started for %s (Gen %d)%s", game->title, game->gen2 ? 2 : 1, where);
@@ -2115,7 +2147,8 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
 
 /* GB_START {flags:u8 (bit 0: send the wrapper's log, bit 1: Pico, bit 2: detect the generation, bit 3: the link port, bit 4: a
  * self-paced host), title[16] (the cartridge header's, 0x134), name[20] (UTF-16LE, 10 words)}. A wrapper the board started on its own
- * gives way. */
+ * gives way. Detected, the generation is the cartridge's first sync's behind a Pico, and a self-paced host's is the room's
+ * (GB-Link merge), in GB_STATE once the board has joined it. */
 static int32_t start_wrapper(const struct request *request)
 {
     stop_wrapper();
@@ -2124,8 +2157,9 @@ static int32_t start_wrapper(const struct request *request)
     const bool port = flags & UDS_GB_START_PORT;
     if (port && !linkport_enabled()) return ESP_ERR_INVALID_STATE; /* built without CONFIG_UDS_LINK_PORT */
     const bool pico = port || (flags & UDS_GB_START_PICO);
+    const bool self_paced = !pico && (flags & UDS_GB_START_SELF_PACED);
     const struct gb_game *game = NULL;
-    if (pico && (flags & UDS_GB_START_DETECT)) {
+    if ((pico || self_paced) && (flags & UDS_GB_START_DETECT)) { /* GB-Link merge: self_paced */
         game = &kCartridge;
     } else {
         char title[TITLE_KEY + 1] = {0};
@@ -2147,7 +2181,7 @@ static int32_t start_wrapper(const struct request *request)
     memset(&s_cf, 0, sizeof(s_cf)); /* GB-Link merge: a host's wrapper starts as before */
     const int32_t started = begin_wrapper(game, true, flags & UDS_GB_START_LOG, pico, port ? PICO_AT_PORT : PICO_AT_HOST, name);
     /* GB-Link merge: a host that clocks at its own pace, as a cartridge does (a page's trade engine), gets the wire's rules for one */
-    if (started == ESP_OK && !pico && (flags & UDS_GB_START_SELF_PACED)) udsWireSetMaster(&s_wire, true);
+    if (started == ESP_OK && self_paced) udsWireSetMaster(&s_wire, true);
     return started;
 }
 
@@ -2157,7 +2191,6 @@ static int32_t start_standalone(void)
 {
     memset(&s_cf, 0, sizeof(s_cf)); /* GB-Link merge: it waits for the cartridge (cart_first_clock) */
     s_cf.on = true;
-    if (gblink_port_used()) s_cf.player = 2; /* GB-Link merge: behind a GB-Link the board clocks the cartridge (gblink_port.h) */
     return begin_wrapper(&kCartridge, false, false, true, PICO_AT_PORT, kStandaloneName);
 }
 

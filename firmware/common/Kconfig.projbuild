@@ -95,6 +95,15 @@ config BRIDGE_GBA_VCC_DIVIDER
     help
         2000 for two equal resistors, such as 10 kilohm from pin 1 to the GPIO and 10 kilohm
         from the GPIO to GND.
+config BRIDGE_STATE_IN_3DS_BLOCK
+    bool "Keep the Switch bridge's state in the 3DS side's memory"
+    depends on UDS_LINK_PORT
+    default y if IDF_TARGET_ESP32
+    help
+        The 3DS side's static data idles in the Nintendo Switch mode, and the Switch side's in the 3DS mode. Where both do not fit
+        side by side (the classic ESP32's 180 KB of static data), the Switch bridge's state lives in the 3DS side's block while the
+        board is in the Switch mode, instead of in static data of its own.
+
 config BRIDGE_STATUS_LED_GPIO
     int "GPIO driving the status LED (-1: none)"
     range -1 48

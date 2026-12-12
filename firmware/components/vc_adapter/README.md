@@ -35,8 +35,10 @@ Console session code, and the host's messages it replays from a retail 3DS.
 Every change from VC-Adapter is marked `GB-Link merge`, so that a newer VC-Adapter can be
 copied over again with the changes carried across:
 
-- `Kconfig` (from `Kconfig.projbuild`): the link port is allowed on the ESP32-C6 and on by
-  default there, with the GB-Link Wireless Adapter board's pins as the C6's defaults.
+- `Kconfig` (from `Kconfig.projbuild`): the link port is allowed on every chip the firmware
+  builds for, and on by default. Its pins default to the ones the Switch side's adapter uses
+  on the same chip, so one cable serves both modes; on the ESP32-S3 that swaps SI and SO from
+  VC-Adapter's own board. On the ESP32-C6 they are the GB-Link Wireless Adapter board's.
 - `gbwrap.c`, `gbwrap.h`: on its own on the link port the board waits for the cartridge. It
   answers the cartridge's receptionist with the radio off, learns the generation from the
   cartridge's "Please wait" byte, and only then joins a room: one of that generation,
@@ -57,9 +59,8 @@ copied over again with the changes carried across:
   cartridges' bytes to each other as a link cable would (`board_cable.c`). When both are already
   hosting, the one with the lower address joins the other's room. A 3DS's room is always joined.
   `gbwrap_ds_room` tells whether a beacon is a 3DS's Virtual Console room, for the board's
-  Nintendo Switch mode, which listens for one while it waits for a GBA. Behind a GB-Link, where
-  the cartridge is always the second player, it joins a 3DS's room for a battle as well as for a
-  trade.
+  Nintendo Switch mode, which listens for one while it waits for a GBA. Behind a GB-Link, a
+  cartridge that is the second player joins a 3DS's room for a battle as well as for a trade.
   When a 3DS's room is on the air as the cartridge reaches the receptionist, the board makes
   the cartridge the first player, as a 3DS that joins a room is, and the 3DS hosting is the
   second. Link battles need one of each: both games then use the first player's random
@@ -73,13 +74,16 @@ copied over again with the changes carried across:
   answers every byte of the session as the second player would.
   With the board in a GB-Link's expansion port, the link port is the GB-Link's
   (`gblink_port.c`): the board answers the cartridge's offer through the GB-Link's passive
-  mode and then clocks it through its active mode, so the cartridge is always the second
-  player there.
+  mode. A second player is then clocked through the GB-Link's active mode. For a first player
+  the GB-Link stays passive, and the board keeps its replies to the cartridge's next two bytes
+  queued there, worked out on a copy of the 3DS wire run ahead of the cartridge.
+  On a chip with no pulse counter (the ESP32-C3) the interrupt counts one clock edge each
+  time it runs.
 - `gbwrap/uds-room.c` and its header: a room can be given a function that decides which
   beacons it joins, and it is told who sent the beacon, how many nodes the network has and
   takes, and its attributes.
 - `radio.c`, `radio.h`: the beacon can be held back while the board hosting looks at another
-  channel.
+  channel. On a dual-band chip (the ESP32-C5) the radio is held to 2.4 GHz.
 - `gbwrap/uds-session.c` and its header: the session can also be the host's side.
 - `gbwrap/uds-cable.c` and its header: the first unit can be the host's `EF` instead of `00`.
   For a cartridge that is the first player, a sync's zero bytes go out as `fd`, and a sync
@@ -94,4 +98,6 @@ copied over again with the changes carried across:
   random numbers go where the 3DS's game copies them from, and a reply that misses its
   byte inside a block is served with the next one, since the games skip the missed byte when
   they read the block. A menu byte that comes while the 3DS's side of a sync is still finishing
-  is kept and sent once it is done.
+  is kept and sent once it is done. A copy of the wire can be run ahead of the cartridge
+  (`udsWireCopy`), and the wire told which reply an exchange went out with (`udsWireReply`,
+  `udsWireReplied`), for a link port that needs each reply before the byte ahead of it is over.

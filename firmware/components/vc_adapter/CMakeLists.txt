@@ -3,7 +3,7 @@
 # own, board_cable.c, two boards' cartridges linked, battle_clock.c and uds_battle.c, the clock in a Gen 2 battle, player1.c, a
 # cartridge that clocks the link itself, and gblink_port.c, the link port behind a GB-Link on the UART, are GB-Link's. The board's
 # start-up that runs them is common/vc_mode.c.
-# Built only where the link port is wired (UDS_LINK_PORT, on by default on the ESP32-C6), so the other chips' images are unchanged.
+# Built where UDS_LINK_PORT is on: every chip, by default (GB-Link merge).
 set(vc_sources)
 if(CONFIG_UDS_LINK_PORT)
     set(vc_sources "gbwrap.c" "linkport.c" "radio.c" "keys.c" "diag.c"

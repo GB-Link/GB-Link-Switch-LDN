@@ -1,6 +1,8 @@
 /* The cartridge as player 1. A board that joins a 3DS's room makes its cartridge player 1, as a 3DS that joins is (gbwrap.c decides at
  * the receptionist): the cartridge clocks every byte and this board answers as the slave (linkport_slave_start). The 3DS wire
  * (uds-wire.h) was written for exactly that, a permanent slave whose reply to each exchange is decided before the cartridge clocks it.
+ * Behind a GB-Link the replies go to its passive mode, which must have each one before the exchange ahead of it is over
+ * (gblink_port.h): they are decided ahead on a copy of the wire (udsWireCopy), and the wire is told which one each exchange got.
  *
  * Inside a block the cartridge clocks a byte about every 1.2 ms and does not wait, so the reply to the next one has to be ready in the
  * 0.2 ms or so between them. A task of the highest priority runs the wire and nothing else, woken by the link port after each byte, and
@@ -41,9 +43,9 @@ uint32_t player1_quiet_ms(void);
 
 struct player1_counts {
     uint32_t exchanges;  /* bytes the cartridge clocked */
-    uint32_t late;       /* answered FE because the reply was not ready in time */
-    uint32_t mismatched; /* answered with a reply the wire had since changed (other than FE) */
-    uint32_t lost;       /* exchanges the task did not take in time */
+    uint32_t late;       /* answered FE because the reply was not ready in time (behind a GB-Link: nothing queued) */
+    uint32_t mismatched; /* answered with a reply the wire had since changed (other than FE; behind a GB-Link: any) */
+    uint32_t lost;       /* exchanges the task did not take in time (behind a GB-Link: also those it answered unreported) */
     uint32_t broken;     /* bytes that did not go bit for bit (linkport_slave_broken) */
     uint32_t bit_min_us, bit_max_us, gap_min_us; /* linkport_slave_edges, since the last call */
 };

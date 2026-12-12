@@ -51,7 +51,8 @@
 #define UDS_GB_PEEK_ANSWER 0x01
 #define UDS_GB_START_LOG 0x01
 #define UDS_GB_START_PICO 0x02
-#define UDS_GB_START_DETECT 0x04 /* 1.7 on, with PICO: the title is not used; the cartridge's first sync tells its generation */
+#define UDS_GB_START_DETECT 0x04 /* 1.7 on, with PICO: the title is not used; the cartridge's first sync tells its generation. GB-Link
+                                   * merge, with SELF_PACED: the 3DS's room the board joins tells it (GB_STATE's generation) */
 #define UDS_GB_START_PORT 0x08   /* 1.9 on (VC-Adapter board build): the cartridge is on this board's own link port (CONFIG_UDS_LINK_PORT), clocked as PICO */
 #define UDS_GB_START_SELF_PACED 0x10 /* GB-Link merge: with GB_XFER, the host clocks at its own pace as a cartridge does (a page's trade
                                            engine): the wire's rules for such a master (udsWireSetMaster) */
@@ -71,7 +72,8 @@
 #define UDS_EVT_PONG 0x86      /* {token:u32} */
 #define UDS_EVT_TXDONE 0x87    /* {acked:u8, length:u16 LE, first bytes of the frame sent} */
 #define UDS_EVT_KEY_INFO 0x88  /* {slot:u8, present:u8} */
-#define UDS_EVT_GB_STATE 0x90  /* {room:u8, session:u8 (0xFF none), wire phase:u8, generation:u8, channel:u8}, on change */
+#define UDS_EVT_GB_STATE 0x90  /* {room:u8, session:u8 (0xFF none), wire phase:u8, generation:u8, channel:u8}, on change; GB-Link
+                                  merge: + {comm id:u32 LE} of the room joined (0 before) */
 #define UDS_EVT_GB_REPLY 0x91  /* {slave:u8, wire phase:u8}, echoes the GB_XFER seq */
 #define UDS_EVT_GB_STATS 0x92  /* 10 x u32 LE: beacons, frames sent, frames received, dropped (decrypt, replay, other), tx failed,
                                   units sent, units received, transfers; every 5 s */

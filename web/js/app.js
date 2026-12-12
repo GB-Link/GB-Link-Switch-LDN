@@ -1,7 +1,8 @@
-// Page controller. ESP32 board card first, then the cards of the path picked at the top
-// (PATHS): GBA + Switch (adapter and play cards), Switch only (trade card), Celio or Mystery
-// Gift. Board and adapter cards render from one view object each: status line, optional
-// hint, at most one primary action.
+// Page controller. ESP32 board card first, then the cards of the console and path picked at
+// the top. Nintendo Switch (SWITCH_PATHS): GBA + Switch (adapter and play cards), Switch only
+// (trade card), Celio or Mystery Gift. 3DS (VC_PATHS): a Game Boy, this page's game, the pool or
+// online, the last three in vc/side.js. Board and adapter cards render from one view object
+// each: status line, optional hint, at most one primary action.
 
 import { EspDevice, ESP_FILTERS, FAST_BAUD, newer, reopenPort, sleep } from './esp.js';
 import { GbLinkSerial, GbLinkUsb, BOOTROM_VENDOR_ID, isGbLink } from './gblink.js';
@@ -23,6 +24,9 @@ import { parse as parsePk3 } from './trade/pk3.js';
 import { spriteUrl, spriteFallbackUrl } from './trade/sprites.js';
 import { CancelledError, TradeSession } from './trade/session.js';
 import { POOL_SERVER, PoolClient } from './trade/pool.js';
+import { VcBoard } from '../src/services/VcBoard.js?v=108';
+import { fetch3dsKey, find3dsKey, keyFilesFromDrop } from '../src/services/VcKeyFile.js?v=108';
+import { createVcSide } from './vc/side.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -62,7 +66,15 @@ const RESTART_REASONS = {
 
 const state = {
     manifest: null,
-    path: 'gba',            // shown path: gba | emu | switch | celio | gift
+    console: 'switch',      // switch | 3ds
+    path: 'gba',            // shown path: gba | emu | switch | celio | gift, or vc-gb | vc-emu | vc-pool | vc-online
+
+    vcBoard: null,          // VcBoard: the board in its 3DS mode, driven by the 3DS side (state.esp is then null)
+    boardMoving: null,      // 'uds' | 'ldn' while the board changes hands for its 3DS mode or back
+    boardOnItsOwn: false,   // the board went to its 3DS mode by itself, for a 3DS's room (a Game Boy may be playing through it)
+    vcKeyNote: null,        // { text, tone } for the last 3DS key operation
+    vcKeyFetching: false,
+    replacingVcKey: false,
 
     esp: null,
     espPort: null,          // picked port that failed to attach
@@ -255,8 +267,11 @@ function espView() {
     if (state.espPhase === 'connecting') return { busy: true, text: 'Looking for the bridge firmware…' };
     if (state.espPhase === 'installing') return { busy: true, text: state.espNote, progress: state.espProgress };
     if (state.espPhase === 'starting') return { busy: true, text: 'Installed. Waiting for the board to start…' };
+    if (state.boardMoving) {
+        return { busy: true, connected: true, text: state.boardMoving === 'uds' ? 'Putting the board in its 3DS mode…' : 'Putting the board back in its Nintendo Switch mode…' };
+    }
 
-    const esp = state.esp;
+    const esp = state.esp ?? state.vcBoard;
     if (state.espProblem) {
         const view = (ESP_PROBLEMS[state.espProblem.code] ?? ESP_PROBLEMS.gone)(state.espProblem);
         return { ...view, connected: Boolean(esp) };
@@ -275,6 +290,7 @@ function espView() {
             primary: ['Update firmware', () => onEspInstall()],
         };
     }
+    if (state.console === '3ds') return vcEspView(esp, name);
     if (!state.keys?.complete || state.replacingKeys) {
         return {
             connected: true,
@@ -285,6 +301,32 @@ function espView() {
         };
     }
     return { connected: true, done: true, tone: 'good', text: `${name} · firmware ${esp.info.version} · keys stored` };
+}
+
+// The 3DS side needs only the 3DS key.
+function vcEspView(esp, name) {
+    // Firmware without the 3DS mode lists no slot0x2DKeyN among its keys and refuses the key
+    if (state.keys && !('slot0x2DKeyN' in state.keys)) {
+        return {
+            connected: true,
+            tone: 'warn',
+            dot: 'warn',
+            text: `${name} · firmware ${esp.info.version} has no 3DS mode. Install this page’s firmware to use the board with a 3DS.`,
+            primary: ['Install firmware', () => onEspInstall()],
+        };
+    }
+    const stored = Boolean(state.keys?.slot0x2DKeyN);
+    if (!stored || state.replacingVcKey) {
+        return {
+            connected: true,
+            tone: stored ? '' : 'warn',
+            dot: stored ? 'good' : 'warn',
+            text: stored ? `${name} connected. Press Get default Azahar key or drop a file to replace the stored 3DS key.` : `${name} connected. It still needs the 3DS key.`,
+            vcKey: true,
+        };
+    }
+    const mode = state.vcBoard || esp.mode === 'UDS' ? ' · in its 3DS mode' : '';
+    return { connected: true, done: true, tone: 'good', text: `${name} · firmware ${esp.info.version} · 3DS key stored${mode}` };
 }
 
 // ---------------------------------------------------------------- ESP32 board: doing things
@@ -331,11 +373,13 @@ async function rememberedEspPort() {
     return ports.length === 1 ? ports[0] : null;
 }
 
-async function attachEsp(port) {
+// keepMode: a board in its 3DS mode stays in it (the 3DS side), rather than restarting in its Switch mode.
+async function attachEsp(port, keepMode = state.console === '3ds') {
     state.espPhase = 'connecting';
     state.espProblem = null;
     render();
     const device = new EspDevice();
+    device.keepMode = keepMode;
     try {
         await device.open(port);
     } catch (error) {
@@ -349,6 +393,7 @@ async function attachEsp(port) {
     }
     state.askForEsp = false;
     state.espPhase = 'idle';
+    device.keepMode = state.console === '3ds';
     await adoptEsp(device);
 }
 
@@ -367,6 +412,7 @@ async function adoptEsp(device) {
     });
     device.addEventListener('reattached', () => {
         if (state.esp !== device) return;
+        if (device.mode === 'LDN') state.boardOnItsOwn = false;
         const why = RESTART_REASONS[device.info?.reset];
         if (why) log('board', why);
         state.adapter?.quiet(15000);
@@ -380,16 +426,16 @@ async function adoptEsp(device) {
 }
 
 async function refreshEsp() {
-    const esp = state.esp;
+    const esp = state.esp ?? state.vcBoard;
     if (!esp) return;
     const info = esp.info;
     const bundled = state.manifest?.bridge.version;
     $('esp-chip').textContent = CHIP_NAMES[info?.chip] ?? info?.chip ?? 'Unknown';
     $('esp-version').textContent = !info ? 'Older than 2.0' : bundled && newer(bundled, info.version) ? `${info.version} (${bundled} available)` : info.version;
-    $('esp-transport').textContent = info ? (info.transport === 'UART' ? `UART, ${esp.baudRate} baud` : info.transport) : '–';
+    $('esp-transport').textContent = info ? (info.transport === 'UART' ? `UART, ${esp.baudRate ?? FAST_BAUD} baud` : info.transport) : '–';
     try {
         // Left over from a page closed while bridging.
-        if (!state.bridge && !state.gift && (await esp.adapterPort()) === 'host') await esp.setAdapterPort('uart');
+        if (esp === state.esp && esp.mode !== 'UDS' && !state.bridge && !state.gift && (await esp.adapterPort()) === 'host') await esp.setAdapterPort('uart');
         await refreshKeys();
     } catch (error) {
         log('page', describe(error));
@@ -400,6 +446,12 @@ async function refreshEsp() {
 
 
 async function dropEsp(problem = null) {
+    if (state.vcBoard) {
+        const board = state.vcBoard;
+        await vcSide.stopAll();
+        state.vcBoard = null;
+        await board.close().catch(() => {});
+    }
     const device = state.esp;
     if (state.bridge) await stopBridge('The ESP32 board went away.');
     if (state.celio?.running) await celioLeave({ text: 'The ESP32 board went away, so the Celio session ended.', tone: 'bad' });
@@ -409,6 +461,9 @@ async function dropEsp(problem = null) {
     state.keys = null;
     state.keysNote = null;
     state.replacingKeys = false;
+    state.vcKeyNote = null;
+    state.replacingVcKey = false;
+    state.boardOnItsOwn = false;
     state.session = null;
     state.espProblem = problem;
     await device?.close();
@@ -425,6 +480,7 @@ function onEspLine(line) {
         lastRoomLine = line;
     }
     log('board', line);
+    if (line.startsWith('LDN_MODE_RESTART UDS 3DS-room')) state.boardOnItsOwn = true;
     if (line === 'LDN_BRIDGE no keys') refreshKeys();
     if (line.startsWith('LDN_BRIDGE ')) pollSoon();
     if (line.startsWith('LDN_BRIDGE session (')) state.adapter?.quiet(30000);
@@ -443,7 +499,7 @@ async function onEspInstall(eraseAll = false) {
         render();
         return;
     }
-    let port = state.esp?.port ?? (await livePort(state.espPort)) ?? (await rememberedEspPort());
+    let port = state.vcBoard?.port ?? state.esp?.port ?? (await livePort(state.espPort)) ?? (await rememberedEspPort());
     if (!port) {
         state.espPhase = 'choosing';
         render();
@@ -457,6 +513,12 @@ async function onEspInstall(eraseAll = false) {
     state.espProgress = 0;
     render();
     try {
+        if (state.vcBoard) {
+            const board = state.vcBoard;
+            await vcSide.stopAll();
+            state.vcBoard = null;
+            await board.close();
+        }
         if (state.esp) await dropEsp();
         state.espProblem = null;
         const { flashBridge } = await import('./flash-esp.js');
@@ -524,6 +586,11 @@ function disarm(button) {
 // ---------------------------------------------------------------- keys
 
 async function refreshKeys() {
+    if (state.vcBoard?.attached) {
+        state.keys = { ...(state.keys ?? {}), slot0x2DKeyN: await state.vcBoard.hasKey() };
+        render();
+        return;
+    }
     const esp = state.esp;
     if (!esp?.attached) return;
     state.keys = await esp.keyStatus();
@@ -573,6 +640,60 @@ async function onKeysErase() {
     }
 }
 
+// The 3DS key, from Azahar's source on GitHub or from a file from Azahar (src/services/VcKeyFile.js). Only the key goes to the board.
+function vcKeyNote(text, tone = '') {
+    state.vcKeyNote = { text, tone };
+    render();
+}
+
+async function onVcKeyGet() {
+    if (!(state.vcBoard?.attached || state.esp?.attached) || state.vcKeyFetching) return;
+    state.vcKeyFetching = true;
+    vcKeyNote('Getting the default Azahar key from GitHub…');
+    try {
+        const key = await fetch3dsKey();
+        if (key) await storeVcKey(key);
+        else vcKeyNote('GitHub did not answer. Try again, or drop a file from Azahar.', 'bad');
+    } finally {
+        state.vcKeyFetching = false;
+        render();
+    }
+}
+
+async function onVcKeyFiles(files) {
+    if (!files?.length || !(state.vcBoard?.attached || state.esp?.attached)) return;
+    vcKeyNote('Looking for the 3DS key…');
+    let key = null;
+    for (const file of files) {
+        key = await find3dsKey(file).catch(() => null);
+        if (key) break;
+    }
+    if (key) await storeVcKey(key);
+    else vcKeyNote('No 3DS key in that file. Press Get default Azahar key, or drop Azahar’s program or a .zip or .apk from its releases page. The installer does not work.', 'bad');
+}
+
+async function storeVcKey(key) {
+    const board = state.vcBoard?.attached ? state.vcBoard : null;
+    const esp = state.esp?.attached ? state.esp : null;
+    if (!(board || esp)) return;
+    vcKeyNote('Storing the key on the board…');
+    let stored = false;
+    try {
+        stored = board ? await board.storeKey(key) : (await esp.storeKeys({ slot0x2DKeyN: key })).length === 0;
+    } catch (error) {
+        vcKeyNote(`The key could not be stored (${describe(error)}).`, 'bad');
+        return;
+    }
+    if (!stored) {
+        vcKeyNote('The board did not take the key. Connect it again and retry.', 'bad');
+        return;
+    }
+    state.replacingVcKey = false;
+    state.vcKeyNote = null;
+    log('page', 'the 3DS key is stored on the board');
+    await refreshKeys();
+}
+
 function keysLine() {
     if (state.keysNote) return state.keysNote;
     const keys = state.keys;
@@ -583,9 +704,10 @@ function keysLine() {
 
 // ---------------------------------------------------------------- session status
 
+// Not on the 3DS side: a board left quiet listens for a 3DS's room by itself (the Game Boy tab).
 async function pollSession() {
     const esp = state.esp;
-    if (!esp?.attached || state.espPhase !== 'idle' || state.trade) return;
+    if (state.console === '3ds' || !esp?.attached || state.espPhase !== 'idle' || state.trade) return;
     try {
         state.session = await esp.bridgeStatus();
         if (state.polls++ % 3 === 0) state.signal = await esp.signal();
@@ -748,7 +870,7 @@ function adapterView() {
     if (state.customUf2) {
         return { connected: true, text: `${state.customUf2.name} is ready to install.`, primary: [installLabel(), onAdapterInstall] };
     }
-    return { connected: true, done: true, tone: 'good', text: `GB-Link · firmware ${info.version ?? 'unknown'} · wireless adapter mode` };
+    return { connected: true, done: true, tone: 'good', text: `GB-Link · firmware ${info.version ?? 'unknown'}${state.console === '3ds' ? '' : ' · wireless adapter mode'}` };
 }
 
 function installLabel() {
@@ -832,6 +954,7 @@ function onResetLoop({ looping, startedUp }) {
 async function dropAdapter(problem = null) {
     const adapter = state.adapter;
     if (state.bridgePath === 'gba') await stopBridge('The adapter went away.');
+    vcSide.adapterGone(problem?.text ?? 'The adapter was disconnected.');
     state.adapter = null;
     state.adapterInfo = null;
     state.bootDevice = null;
@@ -879,6 +1002,7 @@ async function onAdapterInstall() {
     render();
     if (!adapter) return;
     if (state.bridgePath === 'gba') await stopBridge();
+    vcSide.adapterGone('The adapter is getting new firmware.');
     // Release first: it drops off the bus on restart, which is not an unplug.
     state.adapter = null;
     state.adapterInfo = null;
@@ -1453,8 +1577,16 @@ function renderEmuLink() {
 // gba: GBA linked with the Switch (adapter and play cards). emu: the game in this page's
 // emulator linked with the Switch. switch: Switch alone (trade card). celio: online. gift:
 // Mystery Gift. Board setup is the same for all.
-const PATHS = ['gba', 'emu', 'switch', 'celio', 'gift'];
+const SWITCH_PATHS = ['gba', 'emu', 'switch', 'celio', 'gift'];
+const VC_PATHS = ['vc-gb', 'vc-emu', 'vc-pool', 'vc-online'];
+const PATHS = [...SWITCH_PATHS, ...VC_PATHS];
 const PATH_STORE = 'gblink-switch-path';
+const VC_PATH_STORE = 'gblink-3ds-path';
+const CONSOLE_STORE = 'gblink-console';
+const consoleOf = (path) => (VC_PATHS.includes(path) ? '3ds' : 'switch');
+// Where the page drives the board in its 3DS mode. Elsewhere it is in its Switch mode, where it also listens for a 3DS's room by
+// itself (the Game Boy tab).
+const BOARD_LENT_PATHS = ['vc-emu', 'vc-pool', 'vc-online'];
 
 function remembered(key) {
     try { return localStorage.getItem(key); } catch { return null; }
@@ -1468,23 +1600,177 @@ function remember(key, value) {
 }
 
 function pathBusy() {
-    return Boolean(state.bridge || state.trade || state.celio?.running || state.gift);
+    return Boolean(state.bridge || state.trade || state.celio?.running || state.gift || state.boardMoving || vcSide?.busy());
 }
 
 function choosePath(path, { keep = true } = {}) {
     if (!PATHS.includes(path) || (path !== state.path && pathBusy())) return;
     state.path = path;
-    // The emulator's game pauses while another path is shown.
+    state.console = consoleOf(path);
+    // The emulators' games pause while another path is shown.
     if (state.emuGame) {
         if (path === 'emu') state.emu.emulator.start();
         else state.emu.emulator.stop();
     }
+    vcSide.onPath(path);
     if (keep) {
-        remember(PATH_STORE, path);
+        remember(state.console === '3ds' ? VC_PATH_STORE : PATH_STORE, path);
+        remember(CONSOLE_STORE, state.console);
         history.replaceState(null, '', `${location.pathname}${location.search}#${path}`);
     }
     render();
+    settleBoard();
 }
+
+// The console buttons: the tab last shown for that console.
+function chooseConsole(console) {
+    if (console === state.console || !['switch', '3ds'].includes(console)) return;
+    const store = console === '3ds' ? VC_PATH_STORE : PATH_STORE;
+    const paths = console === '3ds' ? VC_PATHS : SWITCH_PATHS;
+    const last = remembered(store);
+    choosePath(paths.includes(last) ? last : paths[0]);
+}
+
+// ---------------------------------------------------------------- the board on the 3DS side
+
+// The board in its 3DS mode for the shown tab, or back in its Switch mode. A Start on a 3DS tab asks for it (lendBoard). A board
+// that went to its 3DS mode by itself is left there on the Game Boy tab, where a Game Boy may be playing through it.
+async function settleBoard() {
+    if (state.boardMoving) return;
+    if (state.esp) state.esp.keepMode = state.console === '3ds';
+    if (BOARD_LENT_PATHS.includes(state.path)) return;
+    if (state.vcBoard) await reclaimBoard();
+    else if (state.esp?.attached && state.esp.mode === 'UDS' && state.espPhase === 'idle' && !(state.boardOnItsOwn && state.path === 'vc-gb')) {
+        await toSwitchMode(state.esp);
+        await refreshEsp();
+    }
+}
+
+// The Switch driver restarts the board in its Switch mode.
+async function toSwitchMode(esp) {
+    state.boardMoving = 'ldn';
+    render();
+    esp.keepMode = false;
+    try {
+        await esp.attach();
+        state.boardOnItsOwn = false;
+    } catch (error) {
+        log('page', describe(error));
+    } finally {
+        esp.keepMode = state.console === '3ds';
+        state.boardMoving = null;
+    }
+}
+
+// The board for the 3DS side: the page's Switch driver lets go of it, and the 3DS one opens it, which restarts it in its 3DS mode.
+async function lendBoard() {
+    if (state.vcBoard?.attached) return state.vcBoard;
+    const esp = state.esp;
+    if (!esp?.attached) throw new Error('Connect the ESP32 board in step 1 first.');
+    // One that went to its 3DS mode by itself for a 3DS's room goes through its Switch mode, to come back in the page's own.
+    if (esp.mode === 'UDS' && state.boardOnItsOwn) {
+        await toSwitchMode(esp);
+        if (!esp.attached || esp.mode !== 'LDN') throw new Error('The board did not restart. Connect it again in step 1.');
+    }
+    state.boardMoving = 'uds';
+    render();
+    clearInterval(state.pollTimer);
+    state.esp = null;
+    state.session = null;
+    const port = await esp.close();
+    const board = new VcBoard();
+    try {
+        await board.open(port);
+    } catch (error) {
+        const back = board.port ?? (await livePort(port)) ?? port;
+        await board.close().catch(() => {});
+        state.boardMoving = null;
+        await attachEsp(back, true);
+        if (error?.code === 'no-3ds-mode' || error?.code === 'old-firmware') {
+            throw Object.assign(new Error('This board’s firmware has no 3DS mode. Update it in step 1, then press Start again.'), { code: error.code });
+        }
+        throw error;
+    }
+    state.vcBoard = board;
+    state.boardMoving = null;
+    board.addEventListener('log', (event) => {
+        const line = String(event.detail);
+        if (line.startsWith('board: ')) log('board', line.slice(7));
+        else log('board', line);
+    });
+    board.addEventListener('disconnected', () => { if (state.vcBoard === board) dropVcBoard(); });
+    log('board', 'in its 3DS mode');
+    await refreshEsp();
+    return board;
+}
+
+// Back to the Switch driver, which restarts the board in its Switch mode.
+async function reclaimBoard() {
+    const board = state.vcBoard;
+    if (!board) return;
+    await vcSide.stopAll();
+    state.boardMoving = 'ldn';
+    render();
+    state.vcBoard = null;
+    const port = board.port;
+    await board.close().catch(() => {});
+    state.boardMoving = null;
+    const back = (await livePort(port)) ?? port;
+    if (back) await attachEsp(back, false);
+    if (state.esp) state.esp.keepMode = state.console === '3ds';
+    render();
+}
+
+function dropVcBoard() {
+    const board = state.vcBoard;
+    state.vcBoard = null;
+    vcSide.boardGone('The board was unplugged.');
+    board?.close().catch(() => {});
+    state.keys = null;
+    state.espProblem = { code: 'gone', tone: 'warn', text: 'The board was unplugged.' };
+    render();
+}
+
+// The GB-Link's passive mode, in which the Game Boy plays Player 1
+const PASSIVE_FIRMWARE = '3.0.0';
+
+// Why the GB-Link cannot carry a Game Boy's link now, or null.
+function vcAdapterBlocker() {
+    if (state.install || state.adapterPhase !== 'idle') return 'Wait for the adapter in step 2.';
+    if (!state.adapter) return 'Connect the GB-Link adapter in step 2.';
+    return null;
+}
+
+// The board's firmware that takes the generation from the 3DS's room, which a Game Boy through this computer needs
+const ROOM_FIRMWARE = '2.3.1';
+
+// Why the board cannot link with the 3DS now, or null. `what`: computer, pool, online, emu.
+function vcBoardBlocker(what) {
+    if (state.boardMoving || state.espPhase !== 'idle') return 'Wait for the board in step 1.';
+    if (!state.esp?.attached && !state.vcBoard?.attached) return 'Connect the ESP32 board in step 1.';
+    if (!state.keys?.slot0x2DKeyN) return 'Store the 3DS key on the board in step 1.';
+    if (what === 'computer' && newer(ROOM_FIRMWARE, (state.esp ?? state.vcBoard)?.info?.version ?? '0')) return 'Update the board’s firmware in step 1 first.';
+    return null;
+}
+
+const vcSide = createVcSide({
+    $,
+    log,
+    setLine,
+    twice,
+    describe,
+    remember,
+    remembered,
+    render: () => render(),
+    path: () => state.path,
+    board: lendBoard,
+    boardBlocker: vcBoardBlocker,
+    // The GB-Link for a Game Boy through this computer: { link (GbLinkUsb or GbLinkSerial), passive (firmware 3.0 or newer) }
+    adapter: () => (vcAdapterBlocker() ? null : { link: state.adapter, passive: !newer(PASSIVE_FIRMWARE, state.adapterInfo?.version ?? '0') }),
+    adapterBlocker: vcAdapterBlocker,
+    // A run that borrowed the board for the Game Boy tab is over: the board goes back to listening for a 3DS's room by itself
+    done: () => settleBoard(),
+});
 
 const GAME_STORE = 'gblink-switch-game';
 const GAMES = ['wireless', 'cable'];
@@ -2066,24 +2352,43 @@ function renderGame() {
     $('consoles-wireless').hidden = cable;
 }
 
-function renderPaths() {
-    for (const tab of $('paths').children) {
-        const chosen = tab.dataset.path === state.path;
-        tab.setAttribute('aria-selected', String(chosen));
-        tab.tabIndex = chosen ? 0 : -1;
-        tab.disabled = !chosen && pathBusy();
-        tab.title = tab.disabled ? (state.trade ? 'Disconnect from the Switch first.' : state.gift ? 'Stop the Mystery Gift first.' : 'Stop carrying the link first.') : '';
-    }
-    for (const about of $('path-about').children) about.hidden = about.dataset.about !== state.path;
-    for (const card of document.querySelectorAll('main > [data-path]')) card.hidden = card.dataset.path !== state.path;
+function busyTitle() {
+    if (state.boardMoving) return 'Wait for the board.';
+    if (state.trade) return 'Disconnect from the Switch first.';
+    if (state.gift) return 'Stop the Mystery Gift first.';
+    if (vcSide.busy()) return 'Stop the link with the 3DS first.';
+    return 'Stop carrying the link first.';
 }
 
-// Left and right move along the tabs, as in any tab list.
+function renderPaths() {
+    const busy = pathBusy();
+    for (const button of $('consoles').children) {
+        const chosen = button.dataset.pick === state.console;
+        button.setAttribute('aria-pressed', String(chosen));
+        button.disabled = !chosen && busy;
+        button.title = button.disabled ? busyTitle() : '';
+    }
+    for (const element of document.querySelectorAll('[data-console]')) element.hidden = element.dataset.console !== state.console;
+    $('paths').classList.toggle('vc', state.console === '3ds');
+    for (const tab of $('paths').children) {
+        const chosen = tab.dataset.path === state.path;
+        tab.hidden = consoleOf(tab.dataset.path) !== state.console;
+        tab.setAttribute('aria-selected', String(chosen));
+        tab.tabIndex = chosen ? 0 : -1;
+        tab.disabled = !chosen && busy;
+        tab.title = tab.disabled ? busyTitle() : '';
+    }
+    for (const about of $('path-about').children) about.hidden = about.dataset.about !== state.path;
+    for (const card of document.querySelectorAll('main > [data-path]')) card.hidden = !card.dataset.path.split(' ').includes(state.path);
+}
+
+// Left and right move along the console's tabs, as in any tab list.
 function onPathKey(event) {
     const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
     if (!step || pathBusy()) return;
     event.preventDefault();
-    choosePath(PATHS[(PATHS.indexOf(state.path) + step + PATHS.length) % PATHS.length]);
+    const paths = state.console === '3ds' ? VC_PATHS : SWITCH_PATHS;
+    choosePath(paths[(paths.indexOf(state.path) + step + paths.length) % paths.length]);
     $(`path-${state.path}`).focus();
 }
 
@@ -2510,9 +2815,16 @@ function render() {
     setLine('keys-status', keys.text, keys.tone);
     $('esp-details').hidden = !esp.connected;
     $('esp-more').hidden = !esp.connected || esp.busy;
-    $('keys-replace').hidden = !state.keys?.complete;
+    const onSwitch = state.console === 'switch';
+    $('keys-replace').hidden = !onSwitch || !state.keys?.complete;
     if (!armed.has($('keys-replace'))) $('keys-replace').textContent = state.replacingKeys ? 'Keep the stored keys' : 'Replace the keys';
-    $('keys-erase').hidden = !state.keys || !Object.keys(KEY_NAMES).some((flag) => state.keys[flag]);
+    $('keys-erase').hidden = !onSwitch || !state.keys || !Object.keys(KEY_NAMES).some((flag) => state.keys[flag]);
+    $('vc-key-panel').hidden = !esp.vcKey;
+    $('vc-key-get').disabled = state.vcKeyFetching;
+    setLine('vc-key-status', state.vcKeyNote?.text, state.vcKeyNote?.tone);
+    $('vc-key-replace').hidden = onSwitch || !state.keys?.slot0x2DKeyN;
+    $('vc-key-replace').textContent = state.replacingVcKey ? 'Keep the stored 3DS key' : 'Replace the 3DS key';
+    $('esp-mode').textContent = state.vcBoard || state.esp?.mode === 'UDS' ? '3DS' : 'Nintendo Switch';
 
     renderTrade();
 
@@ -2528,10 +2840,14 @@ function render() {
     $('adapter-bootsel').hidden = !state.adapter;
     drawSteps();
 
-    for (const button of $('standalone-setup').children) button.setAttribute('aria-pressed', String(button.dataset.setup === state.standalone));
+    for (const id of ['standalone-setup', 'vc-gb-setup']) {
+        for (const button of $(id).children) button.setAttribute('aria-pressed', String(button.dataset.setup === state.standalone));
+    }
     $('standalone-gblink').hidden = state.standalone !== 'gblink';
     $('standalone-board').hidden = state.standalone !== 'board';
-    const chip = state.esp?.info?.chip;
+    $('vc-gb-gblink').hidden = state.standalone !== 'gblink';
+    $('vc-gb-board').hidden = state.standalone !== 'board';
+    const chip = (state.esp ?? state.vcBoard)?.info?.chip;
     const pinName = (gpios, labels, index) => `GPIO${gpios[index]}${labels ? ` (${labels[index]})` : ''}`;
     const pins = LINK_PINS[chip];
     $('wiring').hidden = Boolean(pins);
@@ -2544,6 +2860,15 @@ function render() {
     $('port-wiring').hidden = Boolean(port);
     $('port-wires').hidden = !port;
     if (port) ['sc', 'si', 'so', 'sd'].forEach((line, index) => { $(`port-${line}`).textContent = pinName(port, PORT_PIN_LABELS[chip], index); });
+    $('vc-wiring').hidden = Boolean(pins);
+    $('vc-wires').hidden = !pins;
+    if (pins) {
+        $('vc-wire-tx').textContent = pinName(pins, LINK_PIN_LABELS[chip], 0);
+        $('vc-wire-rx').textContent = pinName(pins, LINK_PIN_LABELS[chip], 1);
+    }
+    $('vc-port-wiring').hidden = Boolean(port);
+    $('vc-port-wires').hidden = !port;
+    if (port) ['sc', 'si', 'so', 'sd'].forEach((line, index) => { $(`vc-port-${line}`).textContent = pinName(port, PORT_PIN_LABELS[chip], index); });
     $('wiring-check').disabled = !state.esp?.attached || Boolean(state.bridge);
     setLine('wiring-status', state.wiringNote?.text, state.wiringNote?.tone);
 
@@ -2558,10 +2883,25 @@ function render() {
     renderCelio();
     renderGift();
     renderEmu();
+    renderVcGameBoy();
+    vcSide.render();
     if (gbaBridge) setLine('bridge-status', 'Carrying the link. Keep this tab open and in view.', 'good');
     else if (gbaNote) setLine('bridge-status', gbaNote.text, gbaNote.tone);
     else setLine('bridge-status', blocker ?? 'Ready.');
     renderSession();
+}
+
+// The Game Boy with the 3DS standalone needs no page: the board in its Switch mode hears the 3DS's room and switches by itself.
+function renderVcGameBoy() {
+    const connected = state.esp?.attached || state.vcBoard?.attached;
+    let text, tone = '', dot = '';
+    if (state.boardMoving || state.espPhase !== 'idle') { text = 'Wait for the board in step 1.'; dot = 'busy'; }
+    else if (!connected) text = 'Connect the board in step 1 to store the 3DS key on it, or to check it is there. After that it needs no computer.';
+    else if (!state.keys?.slot0x2DKeyN) { text = 'Store the 3DS key on the board in step 1.'; tone = 'warn'; dot = 'warn'; }
+    else if (vcSide.usesAdapter()) text = 'This page carries the link now.';
+    else { text = 'Ready. Power the board from a USB charger, a power bank or this computer, and play.'; tone = 'good'; dot = 'good'; }
+    setLine('vc-gb-status', text, tone);
+    $('vc-gb-dot').className = `dot ${dot}`.trim();
 }
 
 function drawSteps() {
@@ -2602,6 +2942,17 @@ function wireUp() {
     for (const name of ['dragenter', 'dragover']) drop.addEventListener(name, (event) => { event.preventDefault(); drop.classList.add('over'); });
     for (const name of ['dragleave', 'drop']) drop.addEventListener(name, (event) => { event.preventDefault(); drop.classList.remove('over'); });
     drop.addEventListener('drop', (event) => onKeysFile(event.dataTransfer?.files?.[0]));
+    $('vc-key-get').addEventListener('click', onVcKeyGet);
+    $('vc-key-file').addEventListener('change', (event) => {
+        onVcKeyFiles([...(event.target.files ?? [])]);
+        event.target.value = '';
+    });
+    const vcKeyDrop = $('vc-key-drop');
+    for (const name of ['dragenter', 'dragover']) vcKeyDrop.addEventListener(name, (event) => { event.preventDefault(); vcKeyDrop.classList.add('over'); });
+    for (const name of ['dragleave', 'drop']) vcKeyDrop.addEventListener(name, (event) => { event.preventDefault(); vcKeyDrop.classList.remove('over'); });
+    // A dropped Azahar.app is a folder: its program is read from inside it.
+    vcKeyDrop.addEventListener('drop', (event) => { keyFilesFromDrop(event.dataTransfer).then(onVcKeyFiles); });
+    $('vc-key-replace').addEventListener('click', () => { state.replacingVcKey = !state.replacingVcKey; state.vcKeyNote = null; render(); });
     // Stops a file dropped outside the target from replacing the page.
     for (const name of ['dragover', 'drop']) window.addEventListener(name, (event) => event.preventDefault());
 
@@ -2626,6 +2977,7 @@ function wireUp() {
         await dropAdapter({ code: 'gone', text: 'The adapter is restarting in update mode; an RPI-RP2 drive should appear.' });
     });
 
+    $('consoles').addEventListener('click', (event) => chooseConsole(event.target.closest('[data-pick]')?.dataset.pick));
     $('paths').addEventListener('click', (event) => choosePath(event.target.closest('[data-path]')?.dataset.path));
     $('paths').addEventListener('keydown', onPathKey);
     window.addEventListener('hashchange', () => choosePath(location.hash.slice(1), { keep: false }));
@@ -2667,6 +3019,7 @@ function wireUp() {
 
     $('play-game').addEventListener('click', (event) => chooseGame(event.target.closest('[data-game]')?.dataset.game));
     $('standalone-setup').addEventListener('click', (event) => chooseStandalone(event.target.closest('[data-setup]')?.dataset.setup));
+    $('vc-gb-setup').addEventListener('click', (event) => chooseStandalone(event.target.closest('[data-setup]')?.dataset.setup));
     $('bypass-nationally').addEventListener('change', (event) => setBypass(event.target.checked));
     $('celio-bypass').addEventListener('change', (event) => setBypass(event.target.checked));
     $('celio-create').addEventListener('click', () => celioEnter(false));
@@ -2766,7 +3119,7 @@ function wireUp() {
 
     navigator.usb?.addEventListener('connect', onUsbConnect);
     // Release the adapter port if the page closes while bridging.
-    window.addEventListener('pagehide', () => { if (state.bridge) state.bridge.stop(); state.celio?.leave(); state.gift?.stop(); state.emu?.emulator.checkSave(); });
+    window.addEventListener('pagehide', () => { if (state.bridge) state.bridge.stop(); state.celio?.leave(); state.gift?.stop(); state.emu?.emulator.checkSave(); vcSide.pageHidden(); });
     // The emulator's save is kept now rather than at its next check, as the tab may not come back.
     document.addEventListener('visibilitychange', () => { if (document.hidden) state.emu?.emulator.checkSave(); });
 }
@@ -2775,7 +3128,11 @@ async function start() {
     wireUp();
     // URL hash overrides the remembered tree.
     const asked = location.hash.slice(1);
-    state.path = PATHS.includes(asked) ? asked : PATHS.includes(remembered(PATH_STORE)) ? remembered(PATH_STORE) : 'gba';
+    const lastConsole = remembered(CONSOLE_STORE) === '3ds' ? '3ds' : 'switch';
+    const lastPath = remembered(lastConsole === '3ds' ? VC_PATH_STORE : PATH_STORE);
+    state.path = PATHS.includes(asked) ? asked : PATHS.includes(lastPath) && consoleOf(lastPath) === lastConsole ? lastPath : lastConsole === '3ds' ? VC_PATHS[0] : 'gba';
+    state.console = consoleOf(state.path);
+    vcSide.onPath(state.path);
     renderPaths();
     state.source = remembered(SOURCE_STORE) === 'party' ? 'party' : 'pool';
     state.game = remembered(GAME_STORE) === 'cable' ? 'cable' : 'wireless';

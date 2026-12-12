@@ -315,7 +315,7 @@ Type 8 is accepted without a session check and is not acknowledged; type 9 has r
 | `0x14` GB_PEEK | host -> device | `range:1 \| flags:1`: a look at the 3DS's next byte -> GB_PEEKED |
 | `0x82` STATUS | device -> host | `request type:1 \| result:4` (signed, LE; 0 is success) |
 | `0x84` LOG | device -> host | text |
-| `0x90` GB_STATE | device -> host | `room:1 \| session:1 \| phase:1 \| generation:1 \| channel:1`, when it changes |
+| `0x90` GB_STATE | device -> host | `room:1 \| session:1 \| phase:1 \| generation:1 \| channel:1 \| comm id:4`, when it changes; `comm id` (2.3.1 on, LE) is the joined room's, 0 before |
 | `0x91` GB_REPLY | device -> host | `byte:1 \| phase:1`: the byte the 3DS's end shifted back |
 | `0x92` GB_STATS | device -> host | ten counters, every 5 s |
 | `0x93` GB_PICO | device -> host | a GB-Link frame for the GB-Link the host stands in for |
@@ -329,8 +329,12 @@ Its flags:
 | --- | --- |
 | 0 | Send LOG messages |
 | 1 | The board clocks and the host answers as a GB-Link (GB_PICO both ways) |
-| 2 | With bit 1: the title is unknown; the game's first sync tells its generation |
+| 2 | With bit 1: the title is unknown; the game's first sync tells its generation. With bit 4 (2.3.1 on): the 3DS's room tells it |
 | 4 | With GB_XFER: the host clocks at its own pace, as a cartridge does |
+
+With bits 2 and 4 the board joins only a Pokémon Virtual Console room, and GB_STATE's
+`generation` is 0 until it has joined one; then it is that room's game's, 1 or 2. The host
+waits for it before its first GB_XFER.
 
 Without bit 1 the host is the Game Boy that clocks the cable: every GB_XFER is one
 transfer and its GB_REPLY the 3DS's byte. A host that sends nothing for 10 seconds is

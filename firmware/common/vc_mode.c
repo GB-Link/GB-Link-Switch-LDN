@@ -46,10 +46,18 @@ static size_t reclaim_ram(char *first, char *last, esp_err_t *result)
     return *result == ESP_OK ? (size_t)(end - start) : 0;
 }
 
-void vc_mode_lend_ram(void)
+void *vc_mode_lend_ram(size_t keep)
 {
+    const intptr_t align = 16;
+    char *start = (char *)(((intptr_t)_vc_adapter_bss_start + align - 1) & ~(align - 1));
+    char *kept = NULL;
+    if (keep && start + keep <= _vc_adapter_bss_end) {
+        kept = start;
+        start += (keep + align - 1) & ~(align - 1);
+    }
     esp_err_t result;
-    reclaim_ram(_vc_adapter_bss_start, _vc_adapter_bss_end, &result);
+    if (start < _vc_adapter_bss_end) reclaim_ram(start, _vc_adapter_bss_end, &result);
+    return kept;
 }
 
 /* Frames the radio received, from the Wi-Fi task: the wrapper's while it runs. */
@@ -290,6 +298,10 @@ void vc_mode_run(void)
 
 bool vc_mode_supported(void) { return false; }
 void vc_mode_run(void) { abort(); }
-void vc_mode_lend_ram(void) {}
+void *vc_mode_lend_ram(size_t keep)
+{
+    (void)keep;
+    return NULL;
+}
 
 #endif

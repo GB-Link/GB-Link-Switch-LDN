@@ -17,7 +17,10 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "soc/soc_caps.h" /* GB-Link merge */
+#if SOC_PCNT_SUPPORTED    /* GB-Link merge: the ESP32-C3 has no pulse counter */
 #include "driver/pulse_cnt.h"
+#endif
 #include "hal/gpio_ll.h"
 
 /* SI and SO are named from this board's side, as on the GB-Link. */
@@ -262,8 +265,10 @@ static struct {
     bool spoilt;   /* a bit of it was missed, or one of ours went out after the rising edge that reads it */
     uint32_t edge; /* the cycle count at the interrupt before */
 } s_bit;
+#if SOC_PCNT_SUPPORTED /* GB-Link merge: without a pulse counter (the ESP32-C3) the interrupt counts one edge each time it runs */
 static pcnt_unit_handle_t s_count;
 static int s_count_last;
+#endif
 static uint32_t s_quiet_cycles;
 static volatile uint32_t s_slave_broken;
 static volatile uint32_t s_edge_bit_min, s_edge_bit_max, s_edge_gap_min; /* cycles, since linkport_slave_edges */
@@ -308,6 +313,7 @@ static void IRAM_ATTR slave_edge(void)
 {
     const uint32_t now = (uint32_t)esp_cpu_get_cycle_count();
     uint32_t edges = 1;
+#if SOC_PCNT_SUPPORTED /* GB-Link merge */
     if (s_count) {
         int count = 0;
         pcnt_unit_get_count(s_count, &count);
@@ -315,6 +321,7 @@ static void IRAM_ATTR slave_edge(void)
         s_count_last = count;
         if (!edges) return; /* an edge the interrupt before took, having come after it */
     }
+#endif
     const uint32_t since = now - s_bit.edge;
     s_bit.edge = now;
     if (edges == 1) {
@@ -344,6 +351,7 @@ static void IRAM_ATTR slave_edge(void)
 /* The pulse counter on the clock line, counting its falling edges. Without one the interrupt counts one edge each time it runs. */
 static void slave_count_init(void)
 {
+#if SOC_PCNT_SUPPORTED /* GB-Link merge */
     if (s_count) return;
     const pcnt_unit_config_t unit_config = {.low_limit = -1, .high_limit = SLAVE_COUNT_TOP};
     const pcnt_glitch_filter_config_t filter = {.max_glitch_ns = SLAVE_COUNT_GLITCH_NS};
@@ -359,6 +367,7 @@ static void slave_count_init(void)
     }
     if (channel) pcnt_del_channel(channel);
     pcnt_del_unit(unit);
+#endif
 }
 
 static void IRAM_ATTR answer_isr(void *arg)
@@ -438,7 +447,9 @@ void linkport_slave_start(void (*done)(void *context), void *context)
     s_edge_bit_max = 0;
     s_quiet_cycles = esp_rom_get_cpu_ticks_per_us() * SLAVE_QUIET_US;
     slave_count_init();
+#if SOC_PCNT_SUPPORTED /* GB-Link merge */
     if (s_count) pcnt_unit_get_count(s_count, &s_count_last);
+#endif
     gpio_set_level(PIN_SO, 1);
     s_slave_on = true;
     gpio_intr_enable(PIN_SC);

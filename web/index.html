@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>GB-Link Switch LDN</title>
-    <meta name="description" content="Trade and battle with Pokémon FireRed and LeafGreen on the Nintendo Switch: from a real Game Boy Advance or a game played in this page, from the page itself, or online with Celio. This page also sends it Mystery Gift Wonder Cards.">
+    <meta name="description" content="Trade and battle with Pokémon Red, Blue, Yellow, Gold, Silver and Crystal on a 3DS, and with FireRed and LeafGreen on the Nintendo Switch: from a real Game Boy Advance or a game played in this page, from the page itself, or online with Celio. This page also sends it Mystery Gift Wonder Cards.">
     <link rel="icon" href="favicon.ico">
     <link rel="stylesheet" href="style.css">
 </head>
@@ -13,23 +13,32 @@
         <div class="masthead-row">
             <h1>GB-Link Switch LDN</h1>
             <nav class="site-links" aria-label="GB-Link links">
-                <a href="https://pokemon.gblink.io" title="Gen 1 and Gen 2 Pokémon on the 3DS: press Connect 3DS on the Pokémon page">3DS Virtual Console</a>
+                <a href="https://pokemon.gblink.io" title="Gen 1 and Gen 2 Pokémon trades and battles online">Pokémon Gen 1 and 2</a>
                 <a href="https://gblink.io">gblink.io</a>
                 <a href="https://github.com/GB-Link/GB-Link-Switch-LDN">GitHub</a>
             </nav>
         </div>
-        <p>Trade and battle with Pokémon FireRed and LeafGreen on the Nintendo Switch: from a real Game Boy Advance or a game played in this page, from the page itself, or online with Celio. This page also sends it Mystery Gift Wonder Cards.</p>
+        <p data-console="switch">Trade and battle with Pokémon FireRed and LeafGreen on the Nintendo Switch: from a real Game Boy Advance or a game played in this page, from the page itself, or online with Celio. This page also sends it Mystery Gift Wonder Cards.</p>
+        <p data-console="3ds" hidden>Trade and battle with Pokémon Red, Blue, Yellow, Gold, Silver and Crystal on a 3DS: from a real Game Boy or a game played in this page, with the trade pool, or online with players at pokemon.gblink.io.</p>
     </header>
 
     <main>
         <p id="unsupported" class="notice notice-error" hidden></p>
 
-        <nav class="paths" id="paths" role="tablist" aria-label="What links with the Switch">
+        <div class="consoles" id="consoles" role="group" aria-label="Console">
+            <button type="button" data-pick="switch" aria-pressed="true">Nintendo Switch</button>
+            <button type="button" data-pick="3ds" aria-pressed="false">3DS</button>
+        </div>
+        <nav class="paths" id="paths" role="tablist" aria-label="What links with the console">
             <button class="path" type="button" role="tab" id="path-gba" data-path="gba" aria-selected="true">Game Boy Advance</button>
             <button class="path" type="button" role="tab" id="path-emu" data-path="emu" aria-selected="false">Play in this browser</button>
             <button class="path" type="button" role="tab" id="path-switch" data-path="switch" aria-selected="false">Trade from this page</button>
             <button class="path" type="button" role="tab" id="path-celio" data-path="celio" aria-selected="false">Online with Celio</button>
             <button class="path" type="button" role="tab" id="path-gift" data-path="gift" aria-selected="false">Mystery Gift</button>
+            <button class="path" type="button" role="tab" id="path-vc-gb" data-path="vc-gb" data-console="3ds" aria-selected="false" hidden>Game Boy</button>
+            <button class="path" type="button" role="tab" id="path-vc-emu" data-path="vc-emu" data-console="3ds" aria-selected="false" hidden>Play in this browser</button>
+            <button class="path" type="button" role="tab" id="path-vc-pool" data-path="vc-pool" data-console="3ds" aria-selected="false" hidden>Trade from this page</button>
+            <button class="path" type="button" role="tab" id="path-vc-online" data-path="vc-online" data-console="3ds" aria-selected="false" hidden>Online</button>
         </nav>
         <div class="path-about" id="path-about">
             <p data-about="gba">Your Game Boy Advance trades and battles with the Switch. Ruby, Sapphire, Emerald, FireRed, LeafGreen. <span class="needs">Needs an ESP32 board, and a GB-Link adapter or a link cable wired to the board (Ruby and Sapphire need the GB-Link).</span></p>
@@ -37,6 +46,10 @@
             <p data-about="switch" hidden>The Switch trades with this page: Wonder Trade, or your own .pk3 files. <span class="needs">Needs an ESP32 board.</span></p>
             <p data-about="celio" hidden>The Switch trades and battles over the internet with another player: a Game Boy Advance or an emulator at celio.gblink.io, or another Switch. <span class="needs">Needs an ESP32 board.</span></p>
             <p data-about="gift" hidden>Wonder Cards for the Switch from this page: event distributions and the GB-Link Team's cards. <span class="needs">Needs an ESP32 board.</span></p>
+            <p data-about="vc-gb" hidden>Your Game Boy or Game Boy Color trades and battles with the 3DS's Virtual Console game. Red, Blue, Yellow, Gold, Silver, Crystal. <span class="needs">Needs an ESP32 board, and a GB-Link adapter or a link cable wired to the board through a level shifter.</span></p>
+            <p data-about="vc-emu" hidden>A game played in this page trades and battles with the 3DS. Red, Blue, Yellow, Gold, Silver, Crystal. <span class="needs">Needs an ESP32 board.</span></p>
+            <p data-about="vc-pool" hidden>The 3DS trades with the trade pool from this page: the pool picks the Pokémon you get. <span class="needs">Needs an ESP32 board.</span></p>
+            <p data-about="vc-online" hidden>The 3DS trades and battles over the internet with a player at pokemon.gblink.io: a Game Boy, an emulator or another 3DS. <span class="needs">Needs an ESP32 board.</span></p>
         </div>
 
         <section class="card" id="esp-card" aria-labelledby="esp-title">
@@ -44,7 +57,7 @@
                 <span class="step">1</span>
                 <div>
                     <h2 id="esp-title">ESP32 board</h2>
-                    <p class="sub">Joins the Switch's wireless. Recommended: the <a href="https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C6-Pre-Soldered-p-6328.html" target="_blank" rel="noopener">Seeed Studio XIAO ESP32-C6</a>. An ESP32-S3, C5, C3 or the original ESP32 works too.</p>
+                    <p class="sub"><span data-console="switch">Joins the Switch's wireless.</span><span data-console="3ds" hidden>Joins the 3DS's local wireless.</span> Recommended: the <a href="https://www.seeedstudio.com/Seeed-Studio-XIAO-ESP32C6-Pre-Soldered-p-6328.html" target="_blank" rel="noopener">Seeed Studio XIAO ESP32-C6</a>. An ESP32-S3, C5, C3 or the original ESP32 works too.</p>
                 </div>
                 <span class="dot" aria-hidden="true" id="esp-dot"></span>
             </div>
@@ -66,13 +79,28 @@
                 <p class="fine">The Switch's wireless is encrypted with keys from the console. Four of them go from this file to the board over USB. Nothing is uploaded.</p>
             </div>
 
+            <div class="panel" id="vc-key-panel" hidden>
+                <div class="actions">
+                    <button class="primary" id="vc-key-get">Get default Azahar key</button>
+                    <span class="hint">from the Azahar emulator's source on GitHub</span>
+                </div>
+                <label class="drop" id="vc-key-drop">
+                    <input type="file" id="vc-key-file">
+                    <strong>Or drop a file from Azahar here</strong>
+                    <span>its program (<code>azahar.exe</code>, the AppImage, <code>Azahar.app</code>) or a <code>.zip</code> or <code>.apk</code> from its releases page, not the installer; or click to choose the file</span>
+                </label>
+                <p class="status" id="vc-key-status" aria-live="polite"></p>
+                <p class="fine">The 3DS's local wireless is encrypted with a key from the console, which Azahar carries. <strong>Get default Azahar key</strong> reads the key Azahar is built with from its source file <code>default_keys.h</code> on GitHub (60 KB). A dropped file is read in this page only: Azahar's downloads are on its <a href="https://github.com/azahar-emu/azahar/releases" target="_blank" rel="noopener">releases page</a>, and an <code>aes_keys.txt</code> or Azahar's <code>keys.txt</code> with a <code>slot0x2DKeyN</code> line works too. Only the key goes to the board, over USB.</p>
+            </div>
+
             <details class="more" id="esp-details" hidden>
                 <summary>Details</summary>
                 <dl class="facts">
                     <div><dt>Chip</dt><dd id="esp-chip">–</dd></div>
                     <div><dt>Firmware</dt><dd id="esp-version">–</dd></div>
                     <div><dt>Console</dt><dd id="esp-transport">–</dd></div>
-                    <div><dt>Switch’s room</dt><dd id="esp-signal">–</dd></div>
+                    <div data-console="switch"><dt>Switch’s room</dt><dd id="esp-signal">–</dd></div>
+                    <div data-console="3ds" hidden><dt>Mode</dt><dd id="esp-mode">–</dd></div>
                 </dl>
             </details>
             <details class="more" id="esp-more" hidden>
@@ -82,18 +110,20 @@
                     <button id="esp-wipe">Erase everything and install</button>
                     <button id="keys-replace">Replace the keys</button>
                     <button id="keys-erase">Erase the keys</button>
+                    <button id="vc-key-replace" hidden>Replace the 3DS key</button>
                     <button id="esp-disconnect">Disconnect</button>
                 </div>
                 <p class="fine">Installing again keeps the stored keys. Erasing everything does not.</p>
             </details>
         </section>
 
-        <section class="card" id="adapter-card" data-path="gba" aria-labelledby="adapter-title">
+        <section class="card" id="adapter-card" data-path="gba vc-gb" aria-labelledby="adapter-title">
             <div class="card-head">
                 <span class="step">2</span>
                 <div>
                     <h2 id="adapter-title">GB-Link adapter</h2>
-                    <p class="sub">Plugs into the Game Boy Advance in place of a Wireless Adapter, with a Game Boy Color link cable. A Game Boy Advance cable does not work here. Skip this step if the ESP32 board is wired to a link cable itself (Standalone, below).</p>
+                    <p class="sub" data-console="switch">Plugs into the Game Boy Advance in place of a Wireless Adapter, with a Game Boy Color link cable. A Game Boy Advance cable does not work here. Skip this step if the ESP32 board is wired to a link cable itself (Standalone, below).</p>
+                    <p class="sub" data-console="3ds" hidden>The Game Boy links to it with a Game Boy Color link cable. Connect it here to play through this computer, or to install or update its firmware for playing standalone. Skip this step if the ESP32 board is wired to a link cable itself (ESP32 only, below).</p>
                 </div>
                 <span class="dot" aria-hidden="true" id="adapter-dot"></span>
             </div>
@@ -533,6 +563,341 @@
             <details class="more">
                 <summary>Where the cards come from</summary>
                 <p class="fine">All of them come from <a href="https://github.com/GB-Link/gblink-wondercards" target="_blank" rel="noopener">gblink-wondercards</a>. Event distributions and the Project Wonder (Goppier) events are the FireRed and LeafGreen events there, the same bytes the distribution cartridges send. The GB-Link Team's cards are built for the Switch's FireRed and LeafGreen and run on its English games.</p>
+            </details>
+        </section>
+
+        <section class="card" id="vc-gb-card" hidden data-path="vc-gb" aria-labelledby="vc-gb-title">
+            <div class="card-head">
+                <span class="step">3</span>
+                <div>
+                    <h2 id="vc-gb-title">Play</h2>
+                    <p class="sub">Let this page carry the link, or play standalone: the board links the Game Boy with the 3DS by itself, with no computer.</p>
+                </div>
+                <span class="dot" aria-hidden="true" id="vc-gb-dot"></span>
+            </div>
+
+            <div class="choices">
+                <div class="choice">
+                    <h3>Through this computer</h3>
+                    <p>The GB-Link from step 2 and the board both on USB, this page in between. Keep the tab open while you play. The 3DS's room tells the page which games link, and in Gold, Silver and Crystal whether they trade or battle. In Red, Blue and Yellow the first player to pick at the Cable Club menu decides for both.</p>
+                    <div class="vc-game">
+                        <label class="vc-language">3DS <select id="vc-computer-language">
+                                <option value="2">English</option>
+                                <option value="1">Japanese</option>
+                                <option value="3">French</option>
+                                <option value="5">German</option>
+                                <option value="4">Italian</option>
+                                <option value="7">Spanish</option>
+                            </select></label>
+                        <label class="vc-language">Game Boy <select id="vc-computer-gb-language">
+                                <option value="2">English</option>
+                                <option value="1">Japanese</option>
+                                <option value="3">French</option>
+                                <option value="5">German</option>
+                                <option value="4">Italian</option>
+                                <option value="7">Spanish</option>
+                            </select></label>
+                    </div>
+                    <div class="session" id="vc-computer-session" hidden>
+                        <p class="headline"><span class="who">3DS</span> <span id="vc-computer-headline">–</span></p>
+                        <p class="hint" id="vc-computer-hint"></p>
+                        <p class="headline"><span class="who">Game Boy</span> <span id="vc-computer-gb-headline">–</span></p>
+                        <p class="hint" id="vc-computer-gb-hint"></p>
+                        <div class="progress" id="vc-computer-progress" hidden><div class="bar"></div></div>
+                        <p class="fine" id="vc-computer-progress-label" hidden></p>
+                        <div class="vc-turn" id="vc-computer-turn" hidden>
+                            <p class="fine" id="vc-computer-turn-text"></p>
+                            <div class="actions"><button class="primary" id="vc-computer-turn-now">Start turn now</button></div>
+                            <p class="fine">Only once the 3DS shows "Waiting...!": skipping while an animation still plays can put the battle out of step.</p>
+                        </div>
+                    </div>
+                    <div class="actions">
+                        <button class="primary" id="vc-computer-start" disabled>Start</button>
+                        <button id="vc-computer-stop" hidden>Stop</button>
+                    </div>
+                    <p class="status" id="vc-computer-status" aria-live="polite"></p>
+                </div>
+                <div class="choice">
+                    <h3>Standalone</h3>
+                    <p>No computer while you play: power the board from a USB charger, a power bank or this computer.</p>
+                    <p class="status" id="vc-gb-status" aria-live="polite"></p>
+                    <div class="switcher" id="vc-gb-setup" role="group" aria-label="How the ESP32 board reaches the Game Boy">
+                        <button type="button" data-setup="gblink" aria-pressed="true">With a GB-Link</button>
+                        <button type="button" data-setup="board" aria-pressed="false">ESP32 only</button>
+                    </div>
+                    <div id="vc-gb-gblink">
+                        <p class="fine">The Game Boy links to the GB-Link adapter with a Game Boy Color link cable. Plug a XIAO ESP32-C6 or ESP32-S3 into the GB-Link USB V2's expansion port, or wire the two boards together.</p>
+                        <p class="fine" id="vc-wiring">Connect the board in step 1 to see which of its pins go to the adapter's <strong>GP8</strong> and <strong>GP9</strong>.</p>
+                        <table class="wires" id="vc-wires" hidden>
+                            <thead><tr><th>ESP32 board</th><th>GB-Link adapter</th></tr></thead>
+                            <tbody>
+                                <tr><td id="vc-wire-rx"></td><td>GP8</td></tr>
+                                <tr><td id="vc-wire-tx"></td><td>GP9</td></tr>
+                                <tr><td>GND</td><td>GND</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div id="vc-gb-board" hidden>
+                        <p class="fine">The board wired to the plug of a cut link cable, as for the Switch. <a href="https://github.com/GB-Link/GB-Link-Switch-LDN#with-only-an-esp32-board" target="_blank" rel="noopener">Wiring guide</a></p>
+                        <p class="fine" id="vc-port-wiring">Connect the board in step 1 to see which of its pins go to the link cable.</p>
+                        <table class="wires" id="vc-port-wires" hidden>
+                            <thead><tr><th>ESP32 board</th><th>Link cable plug</th></tr></thead>
+                            <tbody>
+                                <tr><td id="vc-port-sc"></td><td>Pin 5, SC</td></tr>
+                                <tr><td id="vc-port-si"></td><td>Pin 3, SI</td></tr>
+                                <tr><td id="vc-port-so"></td><td>Pin 2, SO</td></tr>
+                                <tr><td id="vc-port-sd"></td><td>Pin 4, SD</td></tr>
+                                <tr><td>GND</td><td>Pin 6, GND</td></tr>
+                            </tbody>
+                        </table>
+                        <p class="fine warn">A Game Boy and a Game Boy Color run the link port at 5 V, which the board's pins do not tolerate: put a level shifter between the cable and the board, as the GB-Link Wireless Adapter board has. Leave pin 1 unconnected.</p>
+                    </div>
+                </div>
+            </div>
+
+            <details class="more" open>
+                <summary>On the consoles</summary>
+                <p class="fine"><strong>Through this computer</strong></p>
+                <ol class="fine">
+                    <li>Pick each game's language and press Start. The board restarts in its 3DS mode, which takes a few seconds.</li>
+                    <li>On the 3DS, talk to the Cable Club receptionist and open a room, in Gold, Silver and Crystal the Trade Center or the Colosseum. The board joins it, and the page links the Game Boy for that room's game.</li>
+                    <li>Gold, Silver and Crystal: on the Game Boy, talk to the receptionist and pick the same room.</li>
+                    <li>Red, Blue and Yellow: talk to the receptionist on the Game Boy too. Both consoles show the Cable Club menu, and the first player to pick the Trade Center, the Colosseum or Cancel decides for both: the other console follows by itself.</li>
+                    <li>Trades and battles are buffered: when a game first shows a ghost trade, pick CANCEL; in a ghost battle, pick any action.</li>
+                    <li>In battles the Game Boy plays Player 1 and the 3DS Player 2. The GB-Link needs firmware 3.0 or newer for that (step 2); with older firmware both play Player 2, and two Pokémon with exactly the same Speed can put the battle out of step.</li>
+                </ol>
+                <p class="fine"><strong>Standalone</strong></p>
+                <ol class="fine">
+                    <li>Link the Game Boy to the GB-Link, or to the board's cable, and power both.</li>
+                    <li>On the 3DS, open a room in the Cable Club: talk to the receptionist and pick the Trade Center or the Colosseum. The board hears it and switches to the 3DS.</li>
+                    <li>On the Game Boy, talk to the Cable Club receptionist and pick the same room. The board joins the 3DS's room, and the Game Boy plays Player 1.</li>
+                    <li>If the 3DS's room was not on the air while the Game Boy talked to the receptionist, the Game Boy plays Player 2, and in a battle a turn where both Pokémon are equally fast can put the two games out of step.</li>
+                    <li>The board goes back to the Switch by itself when no Game Boy has come to a receptionist within two minutes, or a minute after the Game Boy has left the Cable Club. It does not switch for the same 3DS room twice until it is powered off and on again.</li>
+                </ol>
+            </details>
+        </section>
+
+        <section class="card" id="vc-emu-card" hidden data-path="vc-emu" aria-labelledby="vc-emu-title">
+            <div class="card-head">
+                <span class="step">2</span>
+                <div>
+                    <h2 id="vc-emu-title">Game</h2>
+                    <p class="sub" id="vc-emu-sub">Pokémon Red, Blue, Yellow, Gold, Silver or Crystal, dumped from your own cartridge, in any language.</p>
+                </div>
+                <span class="dot" aria-hidden="true" id="vc-emu-dot"></span>
+            </div>
+
+            <div id="vc-emu-pick">
+                <label class="drop" id="vc-emu-drop">
+                    <input type="file" id="vc-emu-files" accept=".gb,.gbc,.sgb,.sav,.srm" multiple>
+                    <strong>Drop the game's ROM here, with its <code>.sav</code> if you have one</strong>
+                    <span>or click to choose the files</span>
+                </label>
+                <div class="backups" id="vc-emu-kept" hidden>
+                    <p class="backups-title">Kept in this browser</p>
+                    <ul class="backups-list" id="vc-emu-kept-list"></ul>
+                </div>
+            </div>
+
+            <div class="emu-game" id="vc-emu-game" hidden>
+                <div class="emu-view">
+                    <button type="button" class="emu-icon" id="vc-emu-sound" aria-label="Sound" aria-pressed="true" title="Sound: on"></button>
+                    <button type="button" class="emu-icon" id="vc-emu-full" aria-label="Full screen" title="Full screen"></button>
+                </div>
+                <div class="emu-screen gb"><canvas id="vc-emu-screen" width="160" height="144" aria-label="Game screen"></canvas></div>
+                <div class="emu-touch" id="vc-emu-touch" aria-hidden="true">
+                    <div class="emu-pad">
+                        <div class="emu-dpad">
+                            <div class="emu-key emu-up" data-key="UP">▲</div>
+                            <div class="emu-key emu-left" data-key="LEFT">◀</div>
+                            <div class="emu-key emu-right" data-key="RIGHT">▶</div>
+                            <div class="emu-key emu-down" data-key="DOWN">▼</div>
+                        </div>
+                        <div class="emu-ab">
+                            <div class="emu-key emu-round" data-key="B">B</div>
+                            <div class="emu-key emu-round" data-key="A">A</div>
+                        </div>
+                    </div>
+                    <div class="emu-menu">
+                        <div class="emu-key emu-pill" data-key="SELECT">SELECT</div>
+                        <div class="emu-key emu-pill" data-key="START">START</div>
+                    </div>
+                </div>
+                <div class="emu-toolbar">
+                    <button type="button" id="vc-emu-save">Save file <span class="emu-unsaved" id="vc-emu-unsaved" title="The game saved since its save file was last downloaded" hidden></span></button>
+                    <button type="button" id="vc-emu-load-save">Load a save</button>
+                    <button type="button" id="vc-emu-reset">Reset</button>
+                    <button type="button" id="vc-emu-change">Change game</button>
+                    <input type="file" id="vc-emu-save-file" accept=".sav,.srm" hidden>
+                </div>
+                <p class="fine emu-keys">Arrow keys move. X or A is A, Z or S is B, Enter is Start and Shift is Select. A gamepad works too.</p>
+            </div>
+
+            <p class="status" id="vc-emu-status" aria-live="polite"></p>
+            <p class="fine">The game and its save stay in this browser. Nothing is uploaded. <strong>Save file</strong> downloads the save, to keep it safe or to play it elsewhere.</p>
+        </section>
+
+        <section class="card" id="vc-emu-link-card" hidden data-path="vc-emu" aria-labelledby="vc-emu-link-title">
+            <div class="card-head">
+                <span class="step">3</span>
+                <div>
+                    <h2 id="vc-emu-link-title">Link with the 3DS</h2>
+                    <p class="sub">The game in this page and the 3DS's link as two Game Boys on a cable, through the board. Keep the tab open while you play.</p>
+                </div>
+                <span class="dot" aria-hidden="true" id="vc-emu-link-dot"></span>
+            </div>
+
+            <div class="session" id="vc-emu-session" hidden>
+                <p class="headline" id="vc-emu-headline">–</p>
+                <p class="hint" id="vc-emu-hint"></p>
+            </div>
+            <div class="actions">
+                <button class="primary" id="vc-emu-link-start" disabled>Start</button>
+                <button id="vc-emu-link-stop" hidden>Stop</button>
+            </div>
+            <p class="status" id="vc-emu-link-status" aria-live="polite"></p>
+
+            <details class="more" open>
+                <summary>In the games</summary>
+                <ol class="fine">
+                    <li>Press Start. The board restarts in its 3DS mode, which takes a few seconds.</li>
+                    <li>On the 3DS, open a room in the Cable Club: talk to the receptionist and pick the Trade Center or the Colosseum.</li>
+                    <li>In this page's game, talk to the Cable Club receptionist and pick the same room. The board joins the 3DS's room.</li>
+                    <li>In a battle, a turn where both Pokémon are equally fast can put the two games out of step.</li>
+                </ol>
+            </details>
+        </section>
+
+        <section class="card" id="vc-pool-card" hidden data-path="vc-pool" aria-labelledby="vc-pool-title">
+            <div class="card-head">
+                <span class="step">2</span>
+                <div>
+                    <h2 id="vc-pool-title">Trade</h2>
+                    <p class="sub">Trade with the pool from the 3DS. The board from step 1 is all it takes.</p>
+                </div>
+                <span class="dot" aria-hidden="true" id="vc-pool-dot"></span>
+            </div>
+
+            <div class="vc-game">
+                <div class="switcher" id="vc-pool-gen" role="group" aria-label="The game on the 3DS">
+                    <button type="button" data-gen="1" aria-pressed="false">Red, Blue, Yellow</button>
+                    <button type="button" data-gen="2" aria-pressed="true">Gold, Silver, Crystal</button>
+                </div>
+                <label class="vc-language">Language <select id="vc-pool-language">
+                        <option value="2">English</option>
+                        <option value="1">Japanese</option>
+                        <option value="3">French</option>
+                        <option value="5">German</option>
+                        <option value="4">Italian</option>
+                        <option value="7">Spanish</option>
+                    </select></label>
+            </div>
+            <p class="fine">The pool picks the Pokémon you get, and what the 3DS gives goes into the pool for the next person. See what is in it at <a href="https://pokemon.gblink.io/pool" target="_blank" rel="noopener">pokemon.gblink.io/pool</a>.</p>
+
+            <div class="session" id="vc-pool-session" hidden>
+                <p class="headline" id="vc-pool-headline">–</p>
+                <p class="hint" id="vc-pool-hint"></p>
+                <div class="progress" id="vc-pool-progress" hidden><div class="bar"></div></div>
+                <p class="fine" id="vc-pool-progress-label" hidden></p>
+            </div>
+            <div class="actions">
+                <button class="primary" id="vc-pool-start" disabled>Start</button>
+                <button id="vc-pool-stop" hidden>Stop</button>
+            </div>
+            <p class="status" id="vc-pool-status" aria-live="polite"></p>
+
+            <details class="more" open>
+                <summary>On the 3DS</summary>
+                <ol class="fine">
+                    <li>Press Start. The board restarts in its 3DS mode, which takes a few seconds.</li>
+                    <li>On the 3DS, talk to the Cable Club receptionist and pick the Trade Center, then sit down at the table.</li>
+                    <li>The pool's Pokémon is the other player's. Pick one of yours to trade for it.</li>
+                    <li>CANCEL at the table takes you back to the room; sit down again for another Pokémon from the pool.</li>
+                </ol>
+            </details>
+            <details class="more">
+                <summary>More options</summary>
+                <p class="fine"><label class="check"><span>Highest level of the pool's Pokémon</span> <input type="number" id="vc-max-level" min="5" max="100" step="1"></label></p>
+                <p class="fine"><label class="check"><input type="checkbox" id="vc-eggs"> Pokémon from the pool come as Eggs (Gold, Silver, Crystal)</label></p>
+            </details>
+        </section>
+
+        <section class="card" id="vc-online-card" hidden data-path="vc-online" aria-labelledby="vc-online-title">
+            <div class="card-head">
+                <span class="step">2</span>
+                <div>
+                    <h2 id="vc-online-title">Online</h2>
+                    <p class="sub">Trade or battle over the internet with a player at <a href="https://pokemon.gblink.io" target="_blank" rel="noopener">pokemon.gblink.io</a>: on a Game Boy, in an emulator, or with another 3DS on this page.</p>
+                </div>
+                <span class="dot" aria-hidden="true" id="vc-online-dot"></span>
+            </div>
+
+            <div class="vc-game">
+                <div class="switcher" id="vc-online-gen" role="group" aria-label="The game on the 3DS">
+                    <button type="button" data-gen="1" aria-pressed="false">Red, Blue, Yellow</button>
+                    <button type="button" data-gen="2" aria-pressed="true">Gold, Silver, Crystal</button>
+                </div>
+                <label class="vc-language">Language <select id="vc-online-language">
+                        <option value="2">English</option>
+                        <option value="1">Japanese</option>
+                        <option value="3">French</option>
+                        <option value="5">German</option>
+                        <option value="4">Italian</option>
+                        <option value="7">Spanish</option>
+                    </select></label>
+            </div>
+            <div class="switcher" id="vc-online-kind" role="group" aria-label="Trade or battle">
+                <button type="button" data-kind="link" aria-pressed="true">Trade</button>
+                <button type="button" data-kind="battle" aria-pressed="false">Battle</button>
+            </div>
+            <div class="actions vc-room">
+                <label for="vc-room">Room code</label>
+                <input type="text" id="vc-room" placeholder="12345" inputmode="numeric" maxlength="5" autocomplete="off" spellcheck="false">
+                <button class="quiet" id="vc-room-new">New code</button>
+            </div>
+
+            <div class="session" id="vc-online-session" hidden>
+                <p class="headline" id="vc-online-headline">–</p>
+                <p class="hint" id="vc-online-hint"></p>
+                <div class="progress" id="vc-online-progress" hidden><div class="bar"></div></div>
+                <p class="fine" id="vc-online-progress-label" hidden></p>
+                <div class="vc-turn" id="vc-online-turn" hidden>
+                    <p class="fine" id="vc-online-turn-text"></p>
+                    <div class="actions"><button class="primary" id="vc-online-turn-now">Start turn now</button></div>
+                    <p class="fine">Only once the 3DS shows "Waiting...!": skipping while an animation still plays can put the battle out of step.</p>
+                </div>
+            </div>
+            <div class="actions">
+                <button class="primary" id="vc-online-start" disabled>Start</button>
+                <button id="vc-online-stop" hidden>Stop</button>
+            </div>
+            <p class="status" id="vc-online-status" aria-live="polite"></p>
+
+            <details class="more" open>
+                <summary>How it works</summary>
+                <ol class="fine">
+                    <li>Agree on a room code with the other player, or press New code and send it to them. They pick the same game generation and Trade or Battle, at <a href="https://pokemon.gblink.io" target="_blank" rel="noopener">pokemon.gblink.io</a> or on this page.</li>
+                    <li>Press Start. The board restarts in its 3DS mode, which takes a few seconds.</li>
+                    <li>On the 3DS, talk to the Cable Club receptionist and pick the Trade Center or the Colosseum.</li>
+                    <li>Trades and battles with the 3DS are buffered: when the 3DS first shows a ghost trade, pick CANCEL; in its ghost battle, pick any action.</li>
+                    <li>In battles the 3DS plays Player 2. Against another 3DS both are Player 2, so two Pokémon with exactly the same Speed can put the battle out of step.</li>
+                </ol>
+            </details>
+            <details class="more">
+                <summary>Options</summary>
+                <p class="fine"><label class="check"><input type="checkbox" id="vc-sanity"> Check the other player's Pokémon (sanity checks)</label></p>
+                <p class="fine"><label class="check"><input type="checkbox" id="vc-profanity"> Hide rude names</label></p>
+                <p class="fine"><label class="check"><input type="checkbox" id="vc-trade-names"> Received Pokémon get their species name in trades</label></p>
+                <p class="fine"><label class="check"><input type="checkbox" id="vc-battle-names"> The other player's Pokémon show their species name in battles</label></p>
+                <p class="fine"><label class="check"><span>Battle turn time, in seconds (Gold, Silver, Crystal)</span> <input type="number" id="vc-turn-time" min="0" step="1"></label></p>
+            </details>
+        </section>
+
+        <section class="card" id="vc-options-card" hidden data-path="vc-pool vc-online" aria-labelledby="vc-options-title">
+            <details>
+                <summary><h2 id="vc-options-title">Trade server</h2></summary>
+                <p class="fine"><label for="vc-server">Trade server</label> <input type="text" id="vc-server" spellcheck="false" autocomplete="off"> <button class="quiet" id="vc-server-reset" hidden>Back to the usual one</button></p>
+                <p class="fine"><label class="check"><input type="checkbox" id="vc-verbose"> The board's own lines in the log below, and every message</label></p>
             </details>
         </section>
 

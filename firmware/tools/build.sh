@@ -28,7 +28,8 @@ BUILD="$ROOT/build/$CHIP"
 CONFIG="$BUILD/sdkconfig"
 # A setting already in sdkconfig keeps its value, so a changed default starts it afresh.
 for source in "$ROOT/sdkconfig.defaults" "$ROOT/sdkconfig.defaults.$TARGET" \
-              "$ROOT/common/Kconfig.projbuild" "$ROOT/components/rfu_adapter/Kconfig"; do
+              "$ROOT/common/Kconfig.projbuild" "$ROOT/components/rfu_adapter/Kconfig" \
+              "$ROOT/components/vc_adapter/Kconfig"; do
     [ "$source" -nt "$CONFIG" ] && rm -f "$CONFIG"
 done
 IDF=(idf.py -C "$ROOT" -B "$BUILD" -DIDF_TARGET="$TARGET" -DSDKCONFIG="$CONFIG")

@@ -228,6 +228,22 @@ void udsWireExchanged(struct UDSWire* wire, uint32_t nowMs, uint8_t masterByte);
 // whose reply was not ready in time): it is taken as an exchange the 3DS had no unit for.
 void udsWireNoReply(struct UDSWire* wire);
 
+// GB-Link merge: replies decided ahead of their exchange, for a slave that loads each one before the exchange ahead of it is over (a
+// GB-Link's passive mode, gblink_port.h). The reply is decided on a copy of the wire run ahead over the replies already decided
+// (udsWireCopy), and the wire itself is told, before each exchange, which one went out with it (udsWireReplied).
+struct UDSWireReply {
+	uint8_t byte;
+	bool host; // the 3DS's next unit
+	bool fill; // a stand-in for a unit the 3DS has not produced yet
+};
+// udsWirePreload, with what the byte is.
+struct UDSWireReply udsWireReply(struct UDSWire* wire);
+// The exchange about to be given to udsWireExchanged went out with `reply`. False if the wire would now have chosen another.
+bool udsWireReplied(struct UDSWire* wire, struct UDSWireReply reply);
+// `to` becomes a copy of `from` whose units, sent and read, and trace go through `port`: the copy can be run ahead with no effect on
+// `from` or its session.
+void udsWireCopy(struct UDSWire* to, const struct UDSWire* from, const struct UDSUnitPort* port);
+
 CXX_GUARD_END
 
 #endif

@@ -13,6 +13,10 @@
 #include "vc_watch.h"
 
 #include <stdio.h>
+#include "esp_log.h"
+#include <stdlib.h>
+#include <string.h>
+#include "sdkconfig.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -88,7 +92,7 @@ typedef struct
     bool stall_reported;
 } host_client_t;
 
-static struct
+struct bridge_state
 {
     int state;
     bool started;
@@ -154,7 +158,31 @@ static struct
     int64_t room_opened_ms, next_away;  /* the search for a Switch on other channels */
     uint8_t away_index;
     bool away_refused;                  /* the driver would not leave the channel: no search */
-} g;
+};
+
+#if CONFIG_BRIDGE_STATE_IN_3DS_BLOCK
+/* In memory the board's start-up hands over (pia_bridge_set_state): the 3DS side's static data, idle in this mode. */
+static struct bridge_state *s_state;
+#define g (*s_state)
+
+size_t pia_bridge_state_size(void) { return sizeof(struct bridge_state); }
+
+void pia_bridge_set_state(void *memory)
+{
+    if (!memory) memory = heap_caps_malloc(sizeof(struct bridge_state), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!memory) {
+        ESP_LOGE("pia_bridge", "no memory for the bridge's state (%u bytes)", (unsigned)sizeof(struct bridge_state));
+        abort();
+    }
+    memset(memory, 0, sizeof(struct bridge_state));
+    s_state = memory;
+}
+#else
+static struct bridge_state g;
+
+size_t pia_bridge_state_size(void) { return 0; }
+void pia_bridge_set_state(void *memory) { (void)memory; }
+#endif
 
 /* Back-off for a room whose handshake failed, doubling per failure. Each attempt joins as
    a new station, so retrying a silent Switch only piles up dead stations. Keyed by SSID,
@@ -339,16 +367,16 @@ static bool read_room_record(const uint8_t *app, int length, uint8_t rec[APP_REC
 {
     if (length < APP_HEADER + APP_RECORD / 4 * 5 || bin_b16(app) != APP_HEADER) return false;
     const uint8_t *text = app + APP_HEADER;
-    for (int g = 0; g < APP_RECORD / 4; ++g)
+    for (int word = 0; word < APP_RECORD / 4; ++word)
     {
         uint32_t v = 0;
         for (int d = 4; d >= 0; --d)
         {
-            const uint8_t c = text[g * 5 + d];
+            const uint8_t c = text[word * 5 + d];
             if (c < 0x23 || c == 0x5c || c > 0x78) return false;
             v = v * 85 + (uint32_t)(c < 0x5c ? c - 0x23 : c - 0x24);
         }
-        bin_w32(rec + g * 4, v);
+        bin_w32(rec + word * 4, v);
     }
     return true;
 }

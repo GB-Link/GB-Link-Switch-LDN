@@ -43,12 +43,21 @@
 #define REPLY_TIMEOUT_US 20000
 
 #define IDLE_LINE 0xFF /* nobody there */
+#define NO_DATA 0xFE   /* the cartridge sends its byte again */
 #define OFFER 0x01     /* a cartridge's offer, and the answer that makes it the slave */
 
 #define DATA_BYTES 32 /* a power of two */
 #define TAKEN_BYTES 8 /* a power of two */
+#define QUEUED 8      /* a power of two */
+#define EXCHANGES 64  /* a power of two */
 
 enum sub { SUB_ACTIVE, SUB_PASSIVE };
+
+/* A byte queued at the GB-Link in passive mode: an answer of linkport_answer's, or a player-1 session's reply. */
+struct queued_byte {
+    uint8_t byte;
+    bool reply;
+};
 
 static struct {
     bool used, enabled;
@@ -56,13 +65,23 @@ static struct {
     bool gb_mode;      /* the GB-Link said it is in Game Boy mode */
     int64_t setup_us;  /* when Game Boy mode was last asked for */
     enum sub sub;      /* the GB-Link's, as last set */
+    uint8_t idle;      /* the GB-Link's idle byte, as last set */
     int want;          /* what linkport_answer answers with, -1: nothing */
     bool hold;         /* the cartridge took 01: it is the slave and is clocked until linkport_release */
-    bool queued;       /* an answer waits in the GB-Link's queue */
+    volatile bool slave; /* a player-1 session (gblink_port_slave_start): the player-1 task alone reads the GB-Link */
+    /* The bytes queued at the GB-Link in passive mode whose exchange it has not reported yet, oldest first. It reports the cartridge's
+       byte of each exchange answered with one of them, in turn, and nothing of an exchange answered with its idle byte. */
+    struct queued_byte queued[QUEUED];
+    uint32_t queued_in, queued_out;
     uint8_t data[DATA_BYTES];
     uint32_t data_in, data_out;
     uint8_t taken[TAKEN_BYTES];
     uint32_t taken_in, taken_out;
+    struct {
+        uint8_t in, sent;
+        bool reply;
+    } exchanges[EXCHANGES];
+    uint32_t exchanges_in, exchanges_out, exchanges_lost;
     uint8_t rx_state, rx_channel;
     uint16_t rx_length, rx_pos;
     uint8_t rx_buf[MAX_PAYLOAD];
@@ -91,42 +110,88 @@ static void command2(uint8_t id, uint8_t value)
     send(CHANNEL_COMMAND, bytes, sizeof(bytes));
 }
 
-static void queue_answer(void)
+static void queue(uint8_t byte, bool reply)
 {
-    const uint8_t byte = (uint8_t)s.want;
     send(CHANNEL_DATA, &byte, 1);
-    s.queued = true;
+    s.queued[s.queued_in % QUEUED] = (struct queued_byte){.byte = byte, .reply = reply};
+    ++s.queued_in;
 }
 
-/* Puts the GB-Link in the mode the wrapper needs now: passive while an offer is to be answered, active once the cartridge is the
- * slave or nothing is to be answered. */
+static void set_idle(uint8_t byte)
+{
+    if (byte == s.idle) return;
+    command2(CMD_IDLE_BYTE, byte);
+    s.idle = byte;
+}
+
+/* Passive mode, its idle byte first; from active mode only: the GB-Link's program is not restarted while the cartridge may be in the
+ * middle of a byte (the restart command does not wait for the end of one). */
+static void enter_passive(uint8_t idle)
+{
+    if (s.sub == SUB_PASSIVE) {
+        set_idle(idle);
+        return;
+    }
+    command2(CMD_IDLE_BYTE, idle);
+    s.idle = idle;
+    command1(CMD_PASSIVE);
+    s.sub = SUB_PASSIVE;
+    s.queued_in = s.queued_out = 0; /* passive mode starts with nothing queued */
+}
+
+/* Answers kept queued at the GB-Link. The 01 that makes the cartridge the slave one at a time, and only it answers an offer: the wrapper
+ * hears each one it makes the slave. Any other two, so that the GB-Link, which loads a byte for the next exchange when one is over,
+ * always has one: an exchange answered with the idle byte is not reported, and the first exchanges of a player-1 session must be. */
+static unsigned answers_kept(void)
+{
+    return s.want == OFFER ? 1 : 2;
+}
+
+static void keep_answers(void)
+{
+    while (s.queued_in - s.queued_out < answers_kept()) queue((uint8_t)s.want, false);
+}
+
+/* Puts the GB-Link in the mode the wrapper needs now: passive while the cartridge's offers are to be answered, active once the
+ * cartridge is the slave or nothing is to be answered. The idle byte is the answer too (but for an offer), should the queue run dry. */
 static void apply(void)
 {
-    if (!s.gb_mode) return;
+    if (!s.gb_mode || s.slave) return;
     s.data_in = s.data_out = 0;
     if (s.want >= 0 && !s.hold) {
-        command2(CMD_IDLE_BYTE, IDLE_LINE);
-        command1(s.sub == SUB_PASSIVE ? CMD_RESTART : CMD_PASSIVE);
-        s.sub = SUB_PASSIVE;
-        queue_answer();
+        enter_passive(s.want == OFFER ? IDLE_LINE : (uint8_t)s.want);
+        keep_answers();
     } else if (s.sub != SUB_ACTIVE) {
         command1(CMD_ACTIVE);
         s.sub = SUB_ACTIVE;
-        s.queued = false;
+        s.queued_in = s.queued_out = 0;
     }
 }
 
-/* The cartridge clocked a byte the queued answer went out with: it is taken, and a cartridge whose offer was answered 01 is the
- * slave from now on. */
-static void answered(uint8_t in)
+/* The cartridge clocked a byte the oldest queued one went out with. In a player-1 session it is an exchange of the session's; before
+ * one it is taken, and a cartridge whose offer was answered 01 is the slave from now on. */
+static void reported(uint8_t in)
 {
-    s.queued = false;
-    if (s.taken_in - s.taken_out < TAKEN_BYTES) s.taken[s.taken_in++ % TAKEN_BYTES] = in;
-    if (s.want == OFFER && in == OFFER) {
+    const struct queued_byte sent = s.queued[s.queued_out % QUEUED];
+    ++s.queued_out;
+    if (s.slave) {
+        if (s.exchanges_in - s.exchanges_out < EXCHANGES) {
+            s.exchanges[s.exchanges_in % EXCHANGES].in = in;
+            s.exchanges[s.exchanges_in % EXCHANGES].sent = sent.byte;
+            s.exchanges[s.exchanges_in % EXCHANGES].reply = sent.reply;
+            ++s.exchanges_in;
+        } else {
+            ++s.exchanges_lost;
+        }
+        return;
+    }
+    /* (an answer from before a change of answer is not taken, as on this board's own link port) */
+    if (s.want == sent.byte && s.taken_in - s.taken_out < TAKEN_BYTES) s.taken[s.taken_in++ % TAKEN_BYTES] = in;
+    if (s.want == OFFER && sent.byte == OFFER && in == OFFER) {
         s.hold = true;
         apply();
     } else if (s.want >= 0 && !s.hold) {
-        queue_answer();
+        keep_answers();
     }
 }
 
@@ -141,7 +206,9 @@ static void on_frame(uint8_t channel, const uint8_t *payload, size_t length)
             send(CHANNEL_COMMAND, timing, sizeof(timing));
             s.gb_mode = true;
             s.sub = SUB_ACTIVE;
-            s.queued = false;
+            s.idle = 0;
+            s.queued_in = s.queued_out = 0;
+            if (s.slave) enter_passive(NO_DATA);
             apply();
         } else if (status == STATUS_GB_SESSION_FINISHED) {
             s.gb_mode = false;
@@ -152,7 +219,7 @@ static void on_frame(uint8_t channel, const uint8_t *payload, size_t length)
     if (channel != CHANNEL_DATA) return;
     for (size_t i = 0; i < length; ++i) {
         if (s.sub == SUB_PASSIVE) {
-            if (s.queued) answered(payload[i]);
+            if (s.queued_in != s.queued_out) reported(payload[i]);
         } else if (s.data_in - s.data_out < DATA_BYTES) {
             s.data[s.data_in++ % DATA_BYTES] = payload[i];
         }
@@ -215,7 +282,7 @@ static void pump(TickType_t wait)
 
 static void service(void)
 {
-    if (!s.enabled) return;
+    if (!s.enabled || s.slave) return;
     pump(0);
     const int64_t now = esp_timer_get_time();
     if (s.gb_mode || (s.setup_us && now - s.setup_us < SETUP_RESEND_US)) return;
@@ -316,6 +383,54 @@ bool gblink_port_answer_taken(uint8_t *in)
     if (s.taken_in == s.taken_out) return false;
     *in = s.taken[s.taken_out++ % TAKEN_BYTES];
     return true;
+}
+
+void gblink_port_slave_start(void)
+{
+    s.want = -1;
+    s.taken_in = s.taken_out = 0;
+    s.exchanges_in = s.exchanges_out = s.exchanges_lost = 0;
+    if (s.gb_mode) enter_passive(NO_DATA);
+    __sync_synchronize();
+    s.slave = true;
+}
+
+void gblink_port_slave_stop(void)
+{
+    s.slave = false;
+}
+
+bool gblink_port_slave_wait(TickType_t wait)
+{
+    pump(wait);
+    size_t buffered = 0;
+    while (uart_get_buffered_data_len(UART_PORT, &buffered) == ESP_OK && buffered) pump(0);
+    return s.exchanges_in != s.exchanges_out;
+}
+
+unsigned gblink_port_slave_ahead(void)
+{
+    return s.queued_in - s.queued_out;
+}
+
+void gblink_port_slave_queue(uint8_t byte)
+{
+    queue(byte, true);
+}
+
+bool gblink_port_slave_take(uint8_t *in, uint8_t *sent, bool *reply)
+{
+    if (s.exchanges_in == s.exchanges_out) return false;
+    *in = s.exchanges[s.exchanges_out % EXCHANGES].in;
+    *sent = s.exchanges[s.exchanges_out % EXCHANGES].sent;
+    *reply = s.exchanges[s.exchanges_out % EXCHANGES].reply;
+    ++s.exchanges_out;
+    return true;
+}
+
+uint32_t gblink_port_slave_lost(void)
+{
+    return s.exchanges_lost;
 }
 
 void gblink_port_leave(void)

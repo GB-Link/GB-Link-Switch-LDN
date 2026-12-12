@@ -326,8 +326,13 @@ static esp_err_t init_wifi_once(void)
         return result;
     }
     /* 802.11b/g only: the 3DS speaks nothing newer, and it keeps ACK rates plain. */
+#if CONFIG_SOC_WIFI_SUPPORT_5G /* GB-Link merge: dual-band chips (the ESP32-C5) start in 2.4+5 GHz mode, which rejects esp_wifi_set_protocol */
+    wifi_protocols_t protocols = {.ghz_2g = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G, .ghz_5g = WIFI_PROTOCOL_11A};
+    if ((result = esp_wifi_set_protocols(WIFI_IF_STA, &protocols)) != ESP_OK) {
+#else
     if ((result = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G)) !=
         ESP_OK) {
+#endif
         ESP_LOGE("radio", "esp_wifi_set_protocol failed: %s", esp_err_to_name(result));
         return result;
     }
@@ -361,6 +366,9 @@ esp_err_t radio_start(uint8_t channel, const uint8_t mac[6], bool decoy_hw_mac)
     if (decoy_hw_mac) hw_mac[0] ^= 0x02; /* locally administered twin: still an individual address */
     if ((result = esp_wifi_set_mac(WIFI_IF_STA, hw_mac)) == ESP_OK &&
         (result = esp_wifi_start()) == ESP_OK) {
+#if CONFIG_SOC_WIFI_SUPPORT_5G /* GB-Link merge: the 3DS is 2.4 GHz only */
+        esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY);
+#endif
         /* The driver forgets the cap on every esp_wifi_start. The Switch side's own (common/Kconfig.projbuild) wins where lower. */
         int8_t power = TX_POWER;
         if (CONFIG_BRIDGE_WIFI_MAX_TX_POWER && CONFIG_BRIDGE_WIFI_MAX_TX_POWER < power) power = CONFIG_BRIDGE_WIFI_MAX_TX_POWER;

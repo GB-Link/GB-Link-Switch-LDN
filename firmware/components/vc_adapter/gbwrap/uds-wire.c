@@ -428,6 +428,16 @@ void udsWirePoll(struct UDSWire* wire, uint32_t nowMs) {
 	}
 }
 
+// GB-Link merge: the zero bytes of a sync's third loop as the cartridge sends them. A master's first one goes out a transfer late (its
+// rSB is loaded at the end of the transfer before), so its tenth goes with whatever it clocks next. After a CANCEL on both sides a
+// Gen 2 game runs ExitLinkCommunications (pokecrystal engine/link/link.asm), a transfer of its own clock that carries that tenth
+// and leaves 00 in rSB: the first transfer of the table's sync, when its player sits again, carries an eleventh, which is still this
+// sync's and not a raw exchange.
+static unsigned _loop3Zeros(const struct UDSWire* wire) {
+	const bool exits = wire->master && wire->gen2 && wire->cartNybble == 0x0F && wire->hostNybble == 0x0F;
+	return exits ? UDS_WIRE_LOOP3_ZEROS + 1 : UDS_WIRE_LOOP3_ZEROS;
+}
+
 uint8_t udsWirePreload(struct UDSWire* wire) {
 	uint8_t host;
 	wire->preloadHost = false;
@@ -449,7 +459,7 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 		case UDS_WIRE_SYNC_LOOPS12:
 			return wire->syncHigh | wire->hostNybble;
 		case UDS_WIRE_SYNC_LOOP3:
-			return wire->zeros < UDS_WIRE_LOOP3_ZEROS ? 0x00 : UDS_WIRE_NO_DATA;
+			return wire->zeros < _loop3Zeros(wire) ? 0x00 : UDS_WIRE_NO_DATA;
 		case UDS_WIRE_SYNC_DONE:
 			// Both sides are finished: what comes next is an ordinary exchange, so answer it as one.
 			if (wire->syncDone && _hostUnit(wire, &host)) {
@@ -972,9 +982,15 @@ static void _syncByte(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 		return;
 	case UDS_WIRE_SYNC_LOOP3:
 		if (byte == 0x00) {
-			if (++wire->zeros >= UDS_WIRE_LOOP3_ZEROS) {
+			if (++wire->zeros >= _loop3Zeros(wire)) {
 				wire->syncPart = UDS_WIRE_SYNC_DONE;
 			}
+		} else if (wire->zeros >= UDS_WIRE_LOOP3_ZEROS) {
+			// GB-Link merge: the usual zeros are in and ExitLinkCommunications' 00 has not come (see _loop3Zeros): this byte is what
+			// follows the sync, from a master that leaves without it (the page's trade code clocks as a game does, but has no such
+			// exchange)
+			wire->syncPart = UDS_WIRE_SYNC_DONE;
+			_syncByte(wire, nowMs, byte);
 		} else if (_isSync(wire, byte)) {
 			wire->syncPart = UDS_WIRE_SYNC_LOOPS12;
 			wire->zeros = 0;
@@ -1039,6 +1055,30 @@ enum UDSWirePeek udsWirePeek(struct UDSWire* wire, uint8_t high, bool answer, ui
 void udsWireNoReply(struct UDSWire* wire) {
 	wire->preloadHost = false;
 	wire->preloadFill = false;
+}
+
+// GB-Link merge (see uds-wire.h)
+struct UDSWireReply udsWireReply(struct UDSWire* wire) {
+	struct UDSWireReply reply;
+	reply.byte = udsWirePreload(wire);
+	reply.host = wire->preloadHost;
+	reply.fill = wire->preloadFill;
+	return reply;
+}
+
+bool udsWireReplied(struct UDSWire* wire, struct UDSWireReply reply) {
+	// The preload reads in what the 3DS has delivered and drops what the replies before this one left over, as before any exchange.
+	const struct UDSWireReply now = udsWireReply(wire);
+	wire->preloadHost = reply.host;
+	wire->preloadFill = reply.fill;
+	return now.byte == reply.byte && now.host == reply.host && now.fill == reply.fill;
+}
+
+void udsWireCopy(struct UDSWire* to, const struct UDSWire* from, const struct UDSUnitPort* port) {
+	memcpy(to, from, sizeof(*to));
+	to->inner = *port;
+	to->cable.port.context = to;
+	to->cable.port.trace = port->trace ? _countTrace : NULL;
 }
 
 void udsWireExchanged(struct UDSWire* wire, uint32_t nowMs, uint8_t masterByte) {

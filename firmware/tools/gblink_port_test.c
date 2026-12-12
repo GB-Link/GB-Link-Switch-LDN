@@ -9,8 +9,9 @@
    byte, else the idle byte; the idle byte first after the passive program starts) and reports the Game Boy's byte for transfers that
    used a queued one; active clocks each byte of a data frame and returns the replies as one frame. The cartridge offers 01 as the
    master once a frame; an offer answered 01 makes it the slave, 02 the master (pret home/serial.asm, Serial). As the slave it answers
-   its handshake byte and then its sync (61, Gen 2) to each clock. The test plays the wrapper's player 2 loop (gbwrap.c port_poll,
-   cart_first_clock). */
+   its handshake byte and then its sync (61, Gen 2) to each clock. As the master it clocks a byte once a frame, and then a run of
+   bytes, one every 1.2 ms as in a block. The test plays the wrapper's player 2 loop (gbwrap.c port_poll, cart_first_clock), and for player 1 the player-1 task's use
+   of the slave mode (player1.c). */
 
 #include "../components/vc_adapter/gblink_port.c"
 
@@ -71,6 +72,15 @@ static uint8_t cart_clocked(uint8_t in)
     return g_cart.clocked++ == 0 ? 0x02 : CART_SYNC;
 }
 
+/* As the master: the bytes it clocks (k-th: MASTER_BYTE(k)) and the replies it got. */
+#define MASTER_US 1200
+#define MASTER_BYTE(k) ((uint8_t)(0x20 + (k)))
+static struct {
+    unsigned sent;
+    uint8_t got[1024];
+    int64_t next_us, every_us;
+} g_master;
+
 /* Its offer went out and `in` came back. */
 static void cart_offer_answered(uint8_t in)
 {
@@ -81,6 +91,9 @@ static void cart_offer_answered(uint8_t in)
     } else if (in == 0x02) {
         g_cart.state = CART_MASTER;
         ++g_cart.masters;
+        g_master.sent = 0;
+        g_master.every_us = FRAME_US;
+        g_master.next_us = g_us + FRAME_US;
     }
 }
 
@@ -95,6 +108,7 @@ static struct {
     uint8_t parse[5 + MAX_PAYLOAD];
     size_t parse_length;
     unsigned mode_entries, mode_entries_at_3v3;
+    unsigned actives, restarts; /* CMD_ACTIVE heard; CMD_RESTART heard while passive */
     int64_t busy_until; /* active: the last clocked byte's reply goes out then */
 } g_gblink;
 
@@ -123,7 +137,10 @@ static void gblink_command(const uint8_t *bytes, size_t count)
         gblink_clear_passive();
         gblink_status(STATUS_GB_MODE_ACTIVE, g_us + 200);
         break;
-    case CMD_ACTIVE: g_gblink.passive = false; break;
+    case CMD_ACTIVE:
+        ++g_gblink.actives;
+        g_gblink.passive = false;
+        break;
     case CMD_PASSIVE:
         if (g_gblink.passive) break;
         g_gblink.passive = true;
@@ -133,7 +150,10 @@ static void gblink_command(const uint8_t *bytes, size_t count)
         if (count >= 2) g_gblink.idle = bytes[1];
         break;
     case CMD_RESTART:
-        if (g_gblink.passive) gblink_start_passive();
+        if (g_gblink.passive) {
+            ++g_gblink.restarts;
+            gblink_start_passive();
+        }
         break;
     case CMD_VOLTAGE_3V3: g_gblink.volts5 = false; break;
     case CMD_VOLTAGE_5V: g_gblink.volts5 = true; break;
@@ -172,25 +192,34 @@ static void gblink_hears(const uint8_t *bytes, size_t length)
     }
 }
 
-/* The cartridge clocks an offer: passive answers it, anything else leaves the line high. */
-static void cart_offers(void)
+/* A byte the cartridge clocked: passive answers it with the byte it loaded, anything else leaves the line high. */
+static uint8_t gblink_clocked(uint8_t received)
 {
-    if (!g_gblink.powered || !g_gblink.gb_mode || !g_gblink.passive) {
-        cart_offer_answered(0xFF);
-        return;
-    }
+    if (!g_gblink.powered || !g_gblink.gb_mode || !g_gblink.passive) return 0xFF;
     const uint8_t answer = g_gblink.loaded;
-    cart_offer_answered(answer);
-    if (g_gblink.scheduled) {
-        const uint8_t received = 0x01;
-        gblink_emit(CHANNEL_DATA, &received, 1, g_us + 100);
-    }
+    if (g_gblink.scheduled) gblink_emit(CHANNEL_DATA, &received, 1, g_us + 100);
     g_gblink.scheduled = false;
     g_gblink.loaded = g_gblink.idle;
     if (g_gblink.queue_tail != g_gblink.queue_head) {
         g_gblink.loaded = g_gblink.queue[g_gblink.queue_tail++ % sizeof(g_gblink.queue)];
         g_gblink.scheduled = true;
     }
+    return answer;
+}
+
+/* The cartridge clocks an offer. */
+static void cart_offers(void)
+{
+    cart_offer_answered(gblink_clocked(0x01));
+}
+
+/* The master clocks its next byte. */
+static void cart_master_clocks(void)
+{
+    const uint8_t reply = gblink_clocked(MASTER_BYTE(g_master.sent));
+    if (g_master.sent < sizeof(g_master.got)) g_master.got[g_master.sent] = reply;
+    ++g_master.sent;
+    g_master.next_us += g_master.every_us;
 }
 
 /* ---- time passes */
@@ -200,11 +229,13 @@ static void world_until(int64_t until)
     while (g_us < until) {
         int64_t next = until;
         if (g_cart.state == CART_OFFERING && g_cart.next_offer_us < next) next = g_cart.next_offer_us;
+        if (g_cart.state == CART_MASTER && g_master.next_us < next) next = g_master.next_us;
         g_us = next;
         if (g_cart.state == CART_OFFERING && g_us >= g_cart.next_offer_us) {
             cart_offers();
             g_cart.next_offer_us += FRAME_US;
         }
+        if (g_cart.state == CART_MASTER && g_us >= g_master.next_us) cart_master_clocks();
     }
 }
 
@@ -284,6 +315,36 @@ static void wrapper_run(int64_t until)
     }
 }
 
+/* ---- the player-1 task behind a GB-Link (player1.c pass_ahead): the exchanges reported, and its replies (A0, A1, ...) kept two ahead */
+
+#define P1_REPLY(k) ((uint8_t)(0xA0 + (k)))
+static struct {
+    unsigned queued, taken, leftovers;
+    bool leftovers_first, in_order, replies_in_order;
+    unsigned first_k; /* the cartridge's byte of the session's first exchange */
+} g_p1;
+
+static void player1_run(int64_t until)
+{
+    while (g_us < until) {
+        uint8_t in, sent;
+        bool reply;
+        while (gblink_port_slave_take(&in, &sent, &reply)) {
+            if (!g_p1.taken) g_p1.first_k = (uint8_t)(in - MASTER_BYTE(0));
+            if (in != MASTER_BYTE(g_p1.first_k + g_p1.taken)) g_p1.in_order = false;
+            if (!reply) {
+                if (g_p1.taken != g_p1.leftovers) g_p1.leftovers_first = false;
+                ++g_p1.leftovers;
+            } else if (sent != P1_REPLY(g_p1.taken - g_p1.leftovers)) {
+                g_p1.replies_in_order = false;
+            }
+            ++g_p1.taken;
+        }
+        while (gblink_port_slave_ahead() < 2) gblink_port_slave_queue(P1_REPLY(g_p1.queued++));
+        gblink_port_slave_wait(1);
+    }
+}
+
 /* ---- */
 
 static int g_failures;
@@ -325,6 +386,53 @@ int main(void)
     check(g_wrap.gen == 2, "and its sync is heard again");
     check(g_gblink.mode_entries == entries, "Game Boy mode is asked for once while the GB-Link is in it");
 
+    /* Player 1: the wrapper answers the offer 02 and hears the cartridge's bytes, once a frame; the player-1 task takes over the
+       answers as they are and keeps its replies queued at the GB-Link, and the cartridge then clocks a run of bytes. */
+    gblink_port_release();
+    memset(&g_wrap, 0, sizeof(g_wrap));
+    cart_receptionist();
+    const unsigned actives = g_gblink.actives;
+    const int64_t offers_until = g_us + 500000;
+    while (g_cart.state != CART_MASTER && g_us < offers_until) {
+        gblink_port_answer(0x02);
+        uint8_t taken;
+        while (gblink_port_answer_taken(&taken)) {
+        }
+        world_until(g_us + 1000);
+    }
+    check(g_cart.masters == 1, "the cartridge's offer answered 02: it is the master (player 1)");
+    int heard = -1;
+    for (const int64_t until = g_us + 3 * FRAME_US; g_us < until;) {
+        uint8_t taken;
+        while (gblink_port_answer_taken(&taken)) heard = taken;
+        world_until(g_us + 1000);
+    }
+    check(heard == MASTER_BYTE(g_master.sent - 1), "the wrapper hears each of the master's bytes before the session");
+    const unsigned sent_before = g_master.sent;
+    gblink_port_slave_start();
+    const unsigned left = gblink_port_slave_ahead();
+    g_p1.leftovers_first = g_p1.in_order = g_p1.replies_in_order = true;
+    player1_run(g_us + 3 * FRAME_US);
+    g_master.every_us = MASTER_US;
+    player1_run(g_us + 300 * MASTER_US);
+    gblink_port_slave_stop();
+    const unsigned run = g_master.sent - sent_before;
+    check(g_gblink.passive && g_gblink.actives == actives && !g_gblink.restarts,
+          "the GB-Link stays passive throughout, its passive program never restarted");
+    check(g_p1.taken + 2 >= run, "every byte of the run is reported (none answered unseen)");
+    check(g_p1.in_order, "the exchanges come in the cartridge's order, none missing");
+    check(heard >= 0 && g_p1.first_k == (unsigned)(heard - MASTER_BYTE(0)) + 1, "the session's first is the byte after the last one heard");
+    check(g_p1.leftovers == left && g_p1.leftovers_first, "the answers queued before the session come first, marked as such");
+    check(g_p1.replies_in_order, "each exchange after them went out with the task's next reply");
+    bool got_replies = g_p1.taken > g_p1.leftovers + 200;
+    for (unsigned i = g_p1.leftovers; i < g_p1.taken && got_replies; ++i) {
+        const unsigned k = g_p1.first_k + i;
+        if (k < sizeof(g_master.got) && g_master.got[k] != P1_REPLY(i - g_p1.leftovers)) got_replies = false;
+    }
+    check(got_replies, "and the cartridge got those replies, in order");
+    check(!gblink_port_slave_lost(), "nothing lost on the board");
+    g_cart.state = CART_OFFERING;
+
     /* Back to the Switch bridge: the port at 3.3 V, the line answered with nothing. */
     gblink_port_leave();
     world_until(g_us + 5000);
@@ -334,7 +442,8 @@ int main(void)
     const unsigned slaves = g_cart.slaves;
     cart_receptionist();
     world_until(g_us + 200000);
-    check(g_cart.slaves == slaves && !g_cart.masters, "a cartridge left at a receptionist is answered by nobody");
+    const unsigned masters = g_cart.masters;
+    check(g_cart.slaves == slaves && g_cart.masters == masters, "a cartridge left at a receptionist is answered by nobody");
 
     printf("GB mode entries %u, cartridge made the slave %u times, the master %u times\n", g_gblink.mode_entries, g_cart.slaves,
            g_cart.masters);
