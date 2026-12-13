@@ -36,6 +36,8 @@ const LAST_BYTE_MS = 1000;
 // Back in active mode, the passive answers still in flight have all come once nothing came for this long
 const QUIET_MS = 50;
 const LOAD_ATTEMPTS = 5;
+// What a game sends each frame while it waits for its link partner
+const WAITING_FOR_PARTNER = 0x01;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const readU32 = (bytes, at) => (bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0;
@@ -111,6 +113,28 @@ export class GbLinkPassive {
             }
             const answer = this._bytes.shift();
             if (--this._unanswered === 0) return answer;
+        }
+    }
+
+    /**
+     * Gives `byte` to a game that waits for its link partner and resolves with true once
+     * the game has taken it (its 01 came back with it), or with false once isStopped() says so.
+     * The adapter's program counts the clock's edges from the start of passive mode, and a
+     * Game Boy that starts driving its clock line later can find it bits into a byte. Then
+     * every 01 comes back as a single higher bit and the game never gets the byte whole, so
+     * the program starts over between two of the game's transfers (`onRestart(answer)`).
+     */
+    async connect(byte, isStopped = () => false, onRestart = null) {
+        for (;;) {
+            const answer = await this.exchange(byte, isStopped);
+            if (answer === null) return false;
+            if (answer === WAITING_FOR_PARTNER) return true;
+            if (answer > WAITING_FOR_PARTNER && (answer & (answer - 1)) === 0) {
+                onRestart?.(answer);
+                await this.restart();
+            } else {
+                await sleep(POLL_MS);
+            }
         }
     }
 

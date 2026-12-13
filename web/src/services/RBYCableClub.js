@@ -36,6 +36,7 @@ export async function enterRbyCableClub(usb, { stopped = () => false, pick = () 
     if (passive) {
         await passive.setMaster(true);
         await passive.setIdleByte(NO_INPUT);
+        if (!await passive.connect(0x02, stopped)) return null;
     }
     let decided = false;
     let menuAt = 0;

@@ -286,7 +286,12 @@ export class GSCBattling extends GSCTrading {
         }
         this.log("Entering the battle room...");
         if (this.isDeviceMaster) {
-            await this.usb.passiveLink.setIdleByte(this.NO_INPUT);
+            const link = this.usb.passiveLink;
+            await link.setIdleByte(this.NO_INPUT);
+            const outOfStep = (answer) => {
+                if (this.verbose) this.log(`[DEBUG] The Game Boy's bytes came out of step (0x${answer.toString(16)}): the GB-Link starts over`);
+            };
+            if (!await link.connect(this.ENTER_ROOM_STATES_DEVICE_MASTER[0][0], () => this.stopTrade, outOfStep)) return false;
             if (!await this.sendPredefinedSection(this.ENTER_ROOM_STATES_DEVICE_MASTER, 0, false, true)) return false;
         } else if (!await this.sendPredefinedSection(this.ENTER_ROOM_STATES, 0, false, true)) {
             return false;
