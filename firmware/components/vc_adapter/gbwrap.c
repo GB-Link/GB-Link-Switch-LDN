@@ -68,25 +68,12 @@ static const uint16_t kStandaloneName[UDS_NAME_WORDS] = {'G', 'B', '-', 'L', 'i'
 #define COMM_ID 0x00170000u
 #define COMM_MASK 0xFFFFC000u
 
-/* GB-Link merge: the generation of an international (English, German, French, Spanish, Italian) Virtual Console title's network, 0
- * for any other. The comm id is 0x0017xx10, xx from the title id (PokeUDS games/vc.py, Bl4ckSh4rk's title list): Red, Blue and Yellow
- * are 0x1710 to 0x171E, Gold, Silver and Crystal 0x1726 to 0x1734 (Blue hosts with Red's; a Gen 2 title hosts each room under one
- * id, whatever the title: hosting_start). The Japanese titles
- * (0x170C to 0x170F, 0x1723 to 0x1725) and the Korean ones (0x1735, 0x1736) lay their names out otherwise: only a host's wrapper,
- * whose trade code knows each language's blocks, joins them (room_generation, room_family). */
-static int vc_generation(uint32_t comm_id)
-{
-    if ((comm_id & 0xFF0000FFu) != 0x00000010u) return 0;
-    const uint32_t title = (comm_id >> 8) & 0xFFFF;
-    if (title >= 0x1710 && title <= 0x171E) return 1;
-    if (title >= 0x1726 && title <= 0x1734) return 2;
-    return 0;
-}
-
-/* GB-Link merge: the generation of any Pokemon Virtual Console title's network (PokeUDS games/vc.py): Red, Green, Blue and Yellow
- * are 0x170C to 0x171E, Gold, Silver and Crystal 0x1723 to 0x1736. A self-paced host that leaves the generation to the board
- * (GB_START's DETECT) gets the one of the room the board joins. Unlike vc_generation, the Japanese and Korean titles count: such a
- * host's trade code lays out each language's blocks. */
+/* GB-Link merge: the generation of a Pokemon Virtual Console title's network, 0 for any other. The comm id is 0x0017xx10, xx from the
+ * title id (PokeUDS games/vc.py, Bl4ckSh4rk's title list): Red, Green, Blue and Yellow are 0x170C to 0x171E, Gold, Silver and Crystal
+ * 0x1723 to 0x1736 (Blue hosts with Red's; a Gen 2 title hosts each room under one id, whatever the title: hosting_start). The
+ * Japanese and Korean titles lay their names out otherwise: the wire takes the room's (room_family), and a cartridge of another
+ * language than the 3DS's game garbles as it would with another cartridge. A self-paced host that leaves the generation to the board
+ * (GB_START's DETECT) gets the one of the room the board joins. */
 static int room_generation(uint32_t comm_id)
 {
     if ((comm_id & 0xFF0000FFu) != 0x00000010u) return 0;
@@ -297,7 +284,7 @@ int gbwrap_ds_room(const uint8_t *frame, size_t length, uint32_t *network_id)
     struct UDSRoomHost host;
     memset(&host, 0, sizeof(host));
     if (length < 24 || !udsRoomParseBeacon(frame + 24, length - 24, &host) || board_address(frame + 10) || room_full(&host)) return 0;
-    const int gen = vc_generation(host.commId);
+    const int gen = room_generation(host.commId);
     if (gen && network_id) *network_id = host.networkId;
     return gen;
 }
@@ -307,7 +294,7 @@ static bool ds_room_heard(void)
 {
     for (unsigned i = 0; i < MAX_HOSTS; ++i) {
         const struct air_host *host = &s_air.hosts[i];
-        if (host->valid && !board_address(host->mac) && vc_generation(host->comm_id)) return true;
+        if (host->valid && !board_address(host->mac) && room_generation(host->comm_id)) return true;
     }
     return false;
 }
@@ -1231,7 +1218,7 @@ static bool cart_first_trade(void)
 static bool cart_first_accept(void *context, const struct UDSRoomHost *host)
 {
     (void)context;
-    const int gen = vc_generation(host->commId);
+    const int gen = room_generation(host->commId);
     if (!gen || !s_cf.gen) return false;
     if (room_full(host)) return false; /* GB-Link merge */
     if (room_turned_away(host)) return false; /* GB-Link merge */

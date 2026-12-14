@@ -7,6 +7,7 @@
 #define NO_DATA 0xFE
 #define PREAMBLE 0xFD
 #define MAIL_PREAMBLE 0x20
+#define MAIL_PREAMBLE_KR 0x52 /* the Korean Gold and Silver's (uds-wire.h UDS_WIRE_MAIL_PREAMBLE_KR) */
 /* A Game Boy frame is 16.74 ms; a little more, so that two bytes never land in one of the cartridge's frames. */
 #define GAP_FRAME_US 18000
 #define GAP_BYTE_US 500
@@ -494,7 +495,7 @@ void boardCableExchanged(struct BoardCable *cable, uint8_t reply, int64_t nowUs)
     note_own(cable, reply);
     if (reply == NO_DATA) {
         cable->block = false;
-    } else if (!cable->block && (reply == PREAMBLE || reply == MAIL_PREAMBLE)) {
+    } else if (!cable->block && (reply == PREAMBLE || reply == MAIL_PREAMBLE || reply == MAIL_PREAMBLE_KR)) {
         /* The cartridge's own bytes go out one exchange late, so it began the block at the exchange before this one: given a
            preamble byte at either, it stores from then on. */
         cable->block = true;

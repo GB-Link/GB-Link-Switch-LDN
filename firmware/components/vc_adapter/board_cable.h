@@ -14,11 +14,11 @@
  * side's last byte are skipped, so that a late burst does not leave the cartridge further behind, nor give it again a byte it has had
  * (a sync's answer that came before a lost unit, then once more after it, would be taken by the sync after).
  *
- * In a block, from the cartridge's first preamble byte ($FD, or $20 for Gen 2's mail) to its next no-data byte ($FE), which it never
- * sends inside one, every byte counts: each goes once, and the clock waits for it, the next going straight after. A cartridge that
- * begins its block before the other repeats its first byte until it is given a preamble byte (Serial_ExchangeBytes), and the other
- * stores everything after the first one it gets; of those repeats only the first is sent, and meanwhile the clock keeps the frame's
- * pace as outside the blocks (the cartridge takes nothing but a preamble byte then). The exchange after the one that gives it a
+ * In a block, from the cartridge's first preamble byte ($FD, or $20 for Gen 2's mail, $52 in Korean) to its next no-data byte ($FE),
+ * which it never sends inside one, every byte counts: each goes once, and the clock waits for it, the next going straight after. A
+ * cartridge that begins its block before the other repeats its first byte until it is given a preamble byte (Serial_ExchangeBytes), and
+ * the other stores everything after the first one it gets; of those repeats only the first is sent, and meanwhile the clock keeps the
+ * frame's pace as outside the blocks (the cartridge takes nothing but a preamble byte then). The exchange after the one that gives it a
  * preamble byte goes without waiting: each side may be waiting for the other's next byte by then.
  *
  * Each side's stream starts with a header ("GB", the version, the cartridge's room, then a random seed), so that a board whose firmware

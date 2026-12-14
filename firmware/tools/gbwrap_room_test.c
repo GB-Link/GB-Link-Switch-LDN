@@ -578,6 +578,79 @@ static void test_stop_scanning(void)
     check(!g_radio_on && !s_active, "the board stops at once");
 }
 
+/* A beacon of `ds`'s room as the radio gives it to the Switch mode's watch (from the 802.11 header on) */
+static size_t beacon_frame(const struct ds *ds, uint8_t *out)
+{
+    memset(g_pending, 0, sizeof(g_pending));
+    ds_beacon((struct ds *)ds);
+    memcpy(out, g_pending[0].mpdu, g_pending[0].length);
+    const size_t length = g_pending[0].length;
+    memset(g_pending, 0, sizeof(g_pending));
+    return length;
+}
+
+#define GREEN_JP 0x00170D10u    /* Japanese Green */
+#define GOLD_KR 0x00173510u     /* Korean Gold */
+
+static void test_standalone_languages(void)
+{
+    printf("On its own (a cartridge on its link port, or the Switch mode watching for a room): Japanese and Korean rooms count too\n");
+    reset();
+    struct ds *green = ds_add("green", 1, 1, GREEN_JP, DS_ACCEPT);
+    struct ds *gold_jp = ds_add("gold-jp", 2, 6, GOLD_JP, DS_ACCEPT);
+    struct ds *gold_kr = ds_add("gold-kr", 3, 11, GOLD_KR, DS_ACCEPT);
+    struct ds *red = ds_add("red", 4, 1, RED_INTL, DS_ACCEPT);
+    uint8_t frame[128];
+    uint32_t network = 0;
+    check(gbwrap_ds_room(frame, beacon_frame(green, frame), &network) == 1 && network == green->network_id,
+          "the Switch mode's watch takes a Japanese Green room as Gen 1");
+    check(gbwrap_ds_room(frame, beacon_frame(gold_jp, frame), NULL) == 2, "and a Japanese Gold room as Gen 2");
+    check(gbwrap_ds_room(frame, beacon_frame(gold_kr, frame), NULL) == 2, "and a Korean Gold room as Gen 2");
+    check(gbwrap_ds_room(frame, beacon_frame(red, frame), NULL) == 1, "and an English Red room as before");
+    struct ds other = *red;
+    other.comm_id = 0x00180010u;
+    check(gbwrap_ds_room(frame, beacon_frame(&other, frame), NULL) == 0, "but not another game's");
+    other = *gold_jp;
+    other.total_nodes = 2;
+    check(gbwrap_ds_room(frame, beacon_frame(&other, frame), NULL) == 0, "nor a full room");
+    other = *gold_jp;
+    other.mac[0] = 0x02, other.mac[1] = 0x47, other.mac[2] = 0x42;
+    check(gbwrap_ds_room(frame, beacon_frame(&other, frame), NULL) == 0, "nor another board's");
+
+    memset(&s_air, 0, sizeof(s_air));
+    const struct UDSRoomHost heard = {.commId = GOLD_KR};
+    air_remember_host(gold_kr->mac, gold_kr->channel, &heard);
+    check(ds_room_heard(), "a Korean 3DS's room on the air makes a waiting cartridge player 1");
+
+    struct UDSRoomHost host;
+    memset(&host, 0, sizeof(host));
+    host.maxNodes = 2;
+    host.totalNodes = 1;
+    memcpy(host.mac, green->mac, 6);
+    memset(&s_cf, 0, sizeof(s_cf));
+    s_cf.on = true;
+    s_cf.gen = 1;
+    s_cf.gen_ms = s_now;
+    s_cf.player = 1;
+    host.commId = GREEN_JP;
+    check(cart_first_accept(NULL, &host), "a Gen 1 cartridge joins a Japanese Green room");
+    memset(&s_cf, 0, sizeof(s_cf));
+    s_cf.on = true;
+    s_cf.gen = 2;
+    s_cf.gen_ms = s_now;
+    s_cf.player = 1;
+    s_cf.menu = 0x71;
+    host.commId = GOLD_KR;
+    check(cart_first_accept(NULL, &host), "a Gen 2 cartridge joins a Korean Gold room");
+    host.commId = GOLD_JP;
+    check(cart_first_accept(NULL, &host), "and a Japanese Gold room");
+    check(room_family(GOLD_JP) == UDS_WIRE_FAMILY_JP && room_family(GREEN_JP) == UDS_WIRE_FAMILY_JP &&
+              room_family(GOLD_KR) == UDS_WIRE_FAMILY_KR && room_family(RED_INTL) == UDS_WIRE_FAMILY_INTL,
+          "and the wire takes each room's language (room_joined)");
+    memset(&s_cf, 0, sizeof(s_cf));
+    memset(&s_air, 0, sizeof(s_air));
+}
+
 int main(int argc, char **argv)
 {
     g_verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -592,6 +665,7 @@ int main(int argc, char **argv)
     test_stop_gen1_silent();
     test_stop_then_start();
     test_stop_scanning();
+    test_standalone_languages();
     printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;
 }
