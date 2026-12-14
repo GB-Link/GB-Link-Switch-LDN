@@ -22,8 +22,10 @@ function roomKind(commId) {
 const KIND_STORE = 'gblink-3ds-kind';
 const ROOM_STORE = 'gblink-3ds-room';
 const GB_LANGUAGE_STORE = 'gblink-3ds-gb-language';
-// The 3DS's Virtual Console games: no Korean release.
-const LANGUAGES = [1, 2, 3, 4, 5, 7];
+// The games' languages, as the trade code numbers them
+const LANGUAGES = [1, 2, 3, 4, 5, 6, 7];
+const KOREAN = 6;
+const ENGLISH = 2;
 // The trade code's kinds of status, as this page's tones.
 const TONES = { success: 'good', error: 'bad', warning: 'warn', active: '' };
 
@@ -32,16 +34,18 @@ const loadTrade = () => Promise.all([
     import('../../src/services/TradingProtocol.js?v=108'),
     import('../../src/services/RBYTrading.js?v=108'),
     import('../../src/services/GSCTrading.js?v=108'),
+    import('../../src/services/GSCTradingKOR.js?v=108'),
     import('../../src/services/RBYBattling.js?v=108'),
     import('../../src/services/GSCBattling.js?v=108'),
     import('../../src/services/VcConnection.js?v=108'),
     import('../../src/services/VcTrading.js?v=108'),
     import('../../src/services/RBYCableClub.js?v=108'),
-]).then(([ws, protocol, rbyTrade, gscTrade, rbyBattle, gscBattle, connection, vcTrading, cableClub]) => ({
+]).then(([ws, protocol, rbyTrade, gscTrade, gscTradeKor, rbyBattle, gscBattle, connection, vcTrading, cableClub]) => ({
     WebSocketClient: ws.WebSocketClient,
     TradingProtocol: protocol.TradingProtocol,
     RBYTrading: rbyTrade.RBYTrading,
     GSCTrading: gscTrade.GSCTrading,
+    GSCTradingKOR: gscTradeKor.GSCTradingKOR,
     RBYBattling: rbyBattle.RBYBattling,
     GSCBattling: gscBattle.GSCBattling,
     VcConnection: connection.VcConnection,
@@ -187,6 +191,7 @@ export function createVcSide(host) {
     // `game`: the 3DS's game once it is in the room (cable-club.js); `inRoom`: the Game Boy is too
     function playerCode(m, link, ws, { gen, kind, lang, vc, log, game = null, inRoom = false }) {
         const battle = kind === 'battle';
+        if (gen === 1 && lang === KOREAN) lang = ENGLISH; // Korean is Gold and Silver only
         const options = {
             language: lang,
             profanityFilter: settings.get('profanityFilter'),
@@ -208,7 +213,7 @@ export function createVcSide(host) {
             if (vc) m.useVcForBattle(protocol, link, gen, { game });
             return protocol;
         }
-        const Trade = gen === 1 ? m.RBYTrading : m.GSCTrading;
+        const Trade = gen === 1 ? m.RBYTrading : lang === KOREAN ? m.GSCTradingKOR : m.GSCTrading;
         const more = gen === 2 ? { convertToEggs: settings.get('convertToEggs') } : {};
         const protocol = new Trade(link, ws, log, kind, buffered, sanity, { ...options, maxLevel: settings.get('maxLevel'), ...more });
         if (vc) m.useVcForTrade(protocol, link, gen, { game });

@@ -87,6 +87,7 @@ struct UDSWire {
 	uint8_t syncHigh; // and its high nybble: 60 in Gen 1; Gen 2 uses 60, 70 (Trade Center) or 80 (Colosseum) by link mode
 	bool gen2; // Gen 2 syncs are recognised in all three ranges
 	bool genDetect; // the generation is not known yet: the cartridge's first sync tells it (udsWireSetGeneration 0)
+	uint8_t family; // GB-Link merge: the 3DS game's language family (UDS_WIRE_FAMILY_*, udsWireSetFamily)
 	int hostNybble; // the 3DS's nybble, -1 until its 6x unit has been read
 	bool syncDone; // the 3DS side of the sync has finished
 	enum UDSWireSyncPart syncPart;
@@ -167,6 +168,14 @@ struct UDSWire {
 #define UDS_WIRE_MAIL_LEAD 10
 #define UDS_WIRE_MAIL_PREAMBLE_BYTE 0x20 // opens the Gen 2 mail block (five of them from a game; the receiver accepts a run of any length)
 
+// GB-Link merge: the games' language families (Lorenzooone's PokemonGB_Online_Trades, as PokeUDS's pokeuds.vc.link Layout). Japanese
+// names are 6 bytes, not 11, so its player block is 65 units shorter; Korean mail opens with a $52 run. Everything else is the same.
+#define UDS_WIRE_FAMILY_INTL 0
+#define UDS_WIRE_FAMILY_JP 1
+#define UDS_WIRE_FAMILY_KR 2
+#define UDS_WIRE_PLAYER_BLOCK_JP 359
+#define UDS_WIRE_MAIL_PREAMBLE_KR 0x52
+
 #define UDS_WIRE_IDLE_LINE 0xFF
 #define UDS_WIRE_NO_DATA 0xFE
 #define UDS_WIRE_ROLE_SLAVE 0x02 // what the slave offers; the master's own offer is 01
@@ -193,6 +202,8 @@ void udsWireInit(struct UDSWire* wire, const struct UDSUnitPort* port);
 void udsWireSetGeneration(struct UDSWire* wire, int generation);
 // 1 or 2, or 0 while it is still to be detected.
 int udsWireGeneration(const struct UDSWire* wire);
+// GB-Link merge: the 3DS game's language family (UDS_WIRE_FAMILY_*), which its room tells; international until set.
+void udsWireSetFamily(struct UDSWire* wire, int family);
 
 // Off by default. On, a menu the cartridge chose first is echoed to the 3DS as the 3DS's own choice is echoed to the cartridge: a
 // Gen 1 game that pressed A while its partner had not uses its own selection and leaves the menu at once (LinkMenu,

@@ -72,8 +72,8 @@ static const uint16_t kStandaloneName[UDS_NAME_WORDS] = {'G', 'B', '-', 'L', 'i'
  * for any other. The comm id is 0x0017xx10, xx from the title id (PokeUDS games/vc.py, Bl4ckSh4rk's title list): Red, Blue and Yellow
  * are 0x1710 to 0x171E, Gold, Silver and Crystal 0x1726 to 0x1734 (Blue hosts with Red's; a Gen 2 title hosts each room under one
  * id, whatever the title: hosting_start). The Japanese titles
- * (0x170C to 0x170F, 0x1723 to 0x1725) and the Korean ones (0x1735, 0x1736) lay their names out otherwise, and their blocks are not
- * the ones the wire carries. */
+ * (0x170C to 0x170F, 0x1723 to 0x1725) and the Korean ones (0x1735, 0x1736) lay their names out otherwise: only a host's wrapper,
+ * whose trade code knows each language's blocks, joins them (room_generation, room_family). */
 static int vc_generation(uint32_t comm_id)
 {
     if ((comm_id & 0xFF0000FFu) != 0x00000010u) return 0;
@@ -96,11 +96,14 @@ static int room_generation(uint32_t comm_id)
     return 0;
 }
 
-/* GB-Link merge: the rooms such a host joins: those whose generation is known. */
-static bool room_detect_accept(void *context, const struct UDSRoomHost *host)
+/* GB-Link merge: the room's language family (uds-wire.h UDS_WIRE_FAMILY_*): the Japanese titles come first in each generation's ids and
+ * the Korean Gold and Silver last (PokeUDS pokeuds/games/vc.py). */
+static int room_family(uint32_t comm_id)
 {
-    (void)context;
-    return room_generation(host->commId) != 0;
+    const uint32_t title = (comm_id >> 8) & 0xFFFF;
+    if ((title >= 0x170C && title <= 0x170F) || (title >= 0x1723 && title <= 0x1725)) return UDS_WIRE_FAMILY_JP;
+    if (title >= 0x1735 && title <= 0x1736) return UDS_WIRE_FAMILY_KR;
+    return UDS_WIRE_FAMILY_INTL;
 }
 
 /* The air, as mGBA's uds-air-radio.c. */
@@ -209,11 +212,44 @@ static struct {
 } s_refused;
 static bool s_room_trying;
 
+/* GB-Link merge: a host's stop while the board is in a 3DS's room. A 3DS whose partner vanishes from its network shows a communication
+   error, and a Gen 2 one whose game leaves the room announces it and waits some five seconds for its partner's own record, which
+   joiner_poll answers. So the board leaves the room first and stops after: once the 3DS has closed the session or sent the board
+   away, once the Gen 2 leave is over, or after PART_WAIT_MS (a Gen 1 game never announces it, and a 3DS may still be in the room),
+   with a deauthentication of the board's own. Meanwhile the host's link is as stopped. */
+#define PART_WAIT_MS 8000
+#define PART_SEND_MS 100 /* from the board's last frame to the radio's stop */
+static struct {
+    bool on;
+    uint32_t ms;      /* when the stop came */
+    uint32_t left_ms; /* when the board was out of the room (0: not yet) */
+} s_part;
+static bool part_poll(void);
+
 /* GB-Link merge: a room with no place left: as many nodes as it takes (two players linked in it), or new clients turned away (network
    attribute bit 1, ctrulib's UDSNETATTR_DisableConnectClients). Its host goes on beaconing it. */
 static bool room_full(const struct UDSRoomHost *host)
 {
     return (host->maxNodes && host->totalNodes >= host->maxNodes) || (host->attributes & 0x0002);
+}
+
+/* GB-Link merge: a host that turned the board away a moment ago (ROOM_REFUSED_MS) */
+static bool room_turned_away(const struct UDSRoomHost *host)
+{
+    return s_refused.on && !memcmp(s_refused.mac, host->mac, 6) && s_now - s_refused.ms < ROOM_REFUSED_MS;
+}
+
+/* GB-Link merge: the rooms a host's wrapper joins: any Virtual Console Pokemon game's (COMM_ID), or with no title given one whose
+   generation is known (room_generation), that has a place left and whose host has not just turned the board away. */
+static bool room_host_accept(void *context, const struct UDSRoomHost *host)
+{
+    (void)context;
+    return (host->commId & COMM_MASK) == (COMM_ID & COMM_MASK) && !room_full(host) && !room_turned_away(host);
+}
+
+static bool room_detect_accept(void *context, const struct UDSRoomHost *host)
+{
+    return room_generation(host->commId) != 0 && room_host_accept(context, host);
 }
 static void hosting_stop(void);
 /* GB-Link merge: the other end is another board (board_cable.h), not a 3DS: the cartridges are linked by the board cable, and the wire
@@ -707,6 +743,7 @@ static void room_joined(void *context, const struct UDSRoomHost *host)
         udsWireSetGeneration(&s_wire, gen);
         logf_host("the 3DS's room is a Gen %d game's", gen);
     }
+    if (room_generation(host->commId)) udsWireSetFamily(&s_wire, room_family(host->commId)); /* GB-Link merge */
     struct UDSSessionConfig config;
     memset(&config, 0, sizeof(config));
     /* The Pia connection id is random per session (2..255). The setup sequence values count from the low 32 bits of the 3DS
@@ -734,21 +771,27 @@ static void room_receive(const uint8_t *datagram, size_t size)
 
 static bool hosting_poll(void);
 
-/* GB-Link merge: a join that went back to scanning without getting into the room (ROOM_REFUSED_MS). The board stops watching that host
-   and scans the channels again. */
-static void room_watch_refusal(void)
+/* GB-Link merge: the board is out of the room it was in, or never got in. The radio stops watching that host and scans the channels
+   again, so that another room can be found; a host that turned the board away is not tried again for ROOM_REFUSED_MS. */
+static void room_release(bool turned_away)
 {
-    const bool trying = s_room.state == UDS_ROOM_AUTH || s_room.state == UDS_ROOM_EAPOL;
-    if (s_room_trying && s_room.state == UDS_ROOM_SCAN && !s_session_active) {
+    if (turned_away) {
         memcpy(s_refused.mac, s_room.host.mac, 6);
         s_refused.ms = s_now;
         s_refused.on = true;
-        if (s_air.have_host && !memcmp(s_air.host.mac, s_room.host.mac, 6)) {
-            s_air.have_host = false;
-            radio_set_watch((const uint8_t[6]){0, 0, 0, 0, 0, 0});
-        }
         logf_host("the room's host turned the board away; not tried again for %u s", ROOM_REFUSED_MS / 1000);
     }
+    if (s_air.have_host && !memcmp(s_air.host.mac, s_room.host.mac, 6)) {
+        s_air.have_host = false;
+        radio_set_watch((const uint8_t[6]){0, 0, 0, 0, 0, 0});
+    }
+}
+
+/* GB-Link merge: a join that went back to scanning without getting into the room. */
+static void room_watch_refusal(void)
+{
+    const bool trying = s_room.state == UDS_ROOM_AUTH || s_room.state == UDS_ROOM_EAPOL;
+    if (s_room_trying && s_room.state == UDS_ROOM_SCAN && !s_session_active) room_release(true);
     s_room_trying = trying;
 }
 
@@ -772,14 +815,19 @@ static void joiner_poll(void)
             s_leave_start_ms = 0;
             s_leave_resent = false;
             udsRoomLeave(&s_room, s_now, REJOIN_HOLD_MS);
+            room_release(false); /* GB-Link merge */
         }
     }
     if (s_session_active) {
         udsSessionPoll(s_session, s_now);
-        if (s_session->state == UDS_STATE_CLOSED) {
+        /* GB-Link merge: the host may also send the board away (a deauthentication) with the session still open. A host that let the
+           board go before its game sent a unit turned it away: its player said no to the board joining. */
+        const bool closed = s_session->state == UDS_STATE_CLOSED;
+        if (closed || s_room.state != UDS_ROOM_JOINED) {
             s_session_active = false;
             s_room.state = UDS_ROOM_SCAN; /* the host is gone: wait for the next beacon */
-            logf_host("the session closed: scanning");
+            logf_host(closed ? "the session closed: scanning" : "the room's host sent the board away: scanning");
+            room_release(!s_session->unitsReceived); /* GB-Link merge */
         }
     }
 }
@@ -1001,7 +1049,7 @@ static void pico_feed(uint8_t b)
 /* GB_PICO {Pico frame} from the host. */
 static void pico_receive(const struct request *request)
 {
-    if (!s_active) return;
+    if (!s_active || s_part.on) return; /* GB-Link merge: s_part.on */
     for (uint8_t i = 0; i < request->length; ++i) pico_feed(request->data[i]);
 }
 
@@ -1186,7 +1234,7 @@ static bool cart_first_accept(void *context, const struct UDSRoomHost *host)
     const int gen = vc_generation(host->commId);
     if (!gen || !s_cf.gen) return false;
     if (room_full(host)) return false; /* GB-Link merge */
-    if (s_refused.on && !memcmp(s_refused.mac, host->mac, 6) && s_now - s_refused.ms < ROOM_REFUSED_MS) return false; /* GB-Link merge */
+    if (room_turned_away(host)) return false; /* GB-Link merge */
     if (gen != s_cf.gen && s_now - s_cf.gen_ms < CART_FIRST_OTHER_GEN_MS) return false;
     const bool board = board_address(host->mac);
     if (board) {
@@ -1936,6 +1984,8 @@ static bool service(void)
     }
     air_poll();
     joiner_poll();
+    if (part_poll()) return more; /* GB-Link merge: leaving the 3DS's room before a stop */
+    if (!s_active) return false;
     if (s_board_partner) { /* GB-Link merge */
         if (s_session_active) {
             /* A Gen 2 cartridge answered 61 waits in its room check with its room byte (cart_first_clock keeps it); any other has none */
@@ -2034,8 +2084,43 @@ static bool service(void)
     return more;
 }
 
+/* GB-Link merge: whether a host's stop waits for the board to leave the 3DS's room (s_part) */
+static bool part_begin(void)
+{
+    if (!s_active || !s_host || !s_session_active || s_room.state != UDS_ROOM_JOINED || s_hosting.on || s_board_partner ||
+        (s_front == FRONT_PICO && s_pico_at == PICO_AT_PORT)) {
+        return false;
+    }
+    memset(&s_part, 0, sizeof(s_part));
+    s_part.on = true;
+    s_part.ms = s_now;
+    logf_host("stopping: the board leaves the 3DS's room first");
+    return true;
+}
+
+static void stop_wrapper(void);
+
+/* Whether the board is still leaving (part_begin); it stops once it has left. */
+static bool part_poll(void)
+{
+    if (!s_part.on) return false;
+    if (!s_part.left_ms) {
+        if (s_session_active && s_room.state == UDS_ROOM_JOINED && s_now - s_part.ms < PART_WAIT_MS) return true;
+        if (s_room.state == UDS_ROOM_JOINED) logf_host("the 3DS did not close the session: the board leaves its room");
+        /* A deauthentication if the board is still in the room (or a join began meanwhile), and no room before the stop */
+        if (s_room.state != UDS_ROOM_SCAN) udsRoomLeave(&s_room, s_now, PART_WAIT_MS);
+        else s_room.scanResumeMs = s_now + PART_WAIT_MS;
+        s_part.left_ms = s_now ? s_now : 1;
+        return true;
+    }
+    if (s_now - s_part.left_ms < PART_SEND_MS) return true;
+    stop_wrapper();
+    return false;
+}
+
 static void stop_wrapper(void)
 {
+    s_part.on = false; /* GB-Link merge */
     if (!s_active) return;
     if (s_front == FRONT_PICO && s_pico_at == PICO_AT_PORT) {
         player1_stop(); /* GB-Link merge */
@@ -2094,7 +2179,7 @@ static int32_t begin_wrapper(const struct gb_game *game, bool host, bool trace, 
     s_room.wantCommId = COMM_ID;
     s_room.wantCommMask = COMM_MASK;
     if (s_cf.on) s_room.accept = cart_first_accept; /* GB-Link merge */
-    else if (!pico && game == &kCartridge) s_room.accept = room_detect_accept; /* GB-Link merge */
+    else s_room.accept = !pico && game == &kCartridge ? room_detect_accept : room_host_accept; /* GB-Link merge */
     memset(s_session, 0, sizeof(*s_session));
     s_session_active = false;
     s_board_partner = false; /* GB-Link merge */
@@ -2218,7 +2303,7 @@ static void watch_standalone_port(void)
 static void transfer(const struct request *request)
 {
     uint8_t payload[2] = {UDS_WIRE_IDLE_LINE, 0xFF};
-    if (s_active && s_front == FRONT_XFER && request->length >= 1) {
+    if (s_active && !s_part.on && s_front == FRONT_XFER && request->length >= 1) { /* GB-Link merge: !s_part.on */
         service();
         payload[0] = udsWirePreload(&s_wire);
         udsWireExchanged(&s_wire, s_now, request->data[0]);
@@ -2232,7 +2317,7 @@ static void transfer(const struct request *request)
 static void peek(const struct request *request)
 {
     uint8_t payload[2] = {UDS_WIRE_PEEK_BUSY, 0};
-    if (s_active && s_front == FRONT_XFER && request->length >= 2) {
+    if (s_active && !s_part.on && s_front == FRONT_XFER && request->length >= 2) { /* GB-Link merge: !s_part.on */
         service();
         payload[0] = (uint8_t)udsWirePeek(&s_wire, request->data[0], request->data[1] & UDS_GB_PEEK_ANSWER, &payload[1]);
     }
@@ -2261,7 +2346,7 @@ static void handle(const struct request *request)
         break;
     case UDS_CMD_GB_STOP:
     case UDS_CMD_STOP:
-        stop_wrapper();
+        if (!s_part.on && !part_begin()) stop_wrapper(); /* GB-Link merge: part_begin */
         send_status(request->type, request->seq, ESP_OK);
         break;
     default:

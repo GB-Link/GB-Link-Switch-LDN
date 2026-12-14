@@ -202,32 +202,10 @@ export class VcGame {
     }
 
     /**
-     * Gen 1's link menu (Serial_ExchangeLinkMenuSelection): `selection` (D0 | cursor, plus 04 with A pressed) twice and a 00, a frame
-     * apart, until a reply in the D range that pressed A or B, or until ours did and theirs is in the D range. Returns their byte.
-     */
-    async linkMenu(selection) {
-        for (;;) {
-            const replies = [];
-            for (const byte of [selection, selection, 0x00]) {
-                await this.frame();
-                replies.push(await this.exchangeByte(byte));
-            }
-            const theirs = replies.slice(1).find((reply) => (reply & 0xF0) === 0xD0);
-            if (theirs === undefined) continue;
-            if ((theirs & 0x0C) || (selection & 0x0C)) {
-                // The clocking side starts one more transfer before it leaves the menu
-                await this.frames(2);
-                await this.transfer(NO_DATA);
-                return theirs;
-            }
-        }
-    }
-
-    /**
-     * Gen 1's link menu when another console decides (two consoles linked through one page): nothing pressed here (D0) until
-     * `pick()` gives the other console's selection, which then goes out instead. Resolves with the selection both games go with:
-     * the other game's when its player pressed first, else ours, which it takes even when its player pressed in the same exchange
-     * (the clocking side's choice wins).
+     * Gen 1's link menu (Serial_ExchangeLinkMenuSelection): `pick()` (D0 | cursor, plus 04 with A pressed), or nothing pressed here
+     * (D0) while it gives null, twice and a 00, a frame apart. Resolves with the selection both games go with: the other game's when
+     * its player pressed first, else ours, which it takes even when its player pressed in the same exchange (the clocking side's
+     * choice wins). A game that takes ours has sent its own cursor, unpressed, by then: not where it goes.
      */
     async followLinkMenu(pick) {
         for (;;) {

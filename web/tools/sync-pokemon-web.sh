@@ -14,9 +14,11 @@ src/services/GbLinkPassive.js
 src/services/GSCBattling.js
 src/services/GSCChecks.js
 src/services/GSCJPMailConverter.js
+src/services/GSCKORMailConverter.js
 src/services/GSCPokemonInfo.js
 src/services/GSCTrading.js
 src/services/GSCTradingDataUtils.js
+src/services/GSCTradingKOR.js
 src/services/GSCUtils.js
 src/services/RBYBattling.js
 src/services/RBYCableClub.js

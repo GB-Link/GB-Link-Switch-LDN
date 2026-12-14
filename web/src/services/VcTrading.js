@@ -84,7 +84,8 @@ function useVcLink(session, link, gen, room, entered = null) {
             let theirs;
             if (gen === 1) {
                 // The Cable Club menu, our room chosen
-                theirs = (await game.linkMenu(0xD0 | 0x04 | room)) & 0x03;
+                const selection = await game.followLinkMenu(() => 0xD0 | 0x04 | room);
+                theirs = selection & 0x08 ? null : selection & 0x03; // B leaves the menu
             } else {
                 theirs = (await game.ensureSync(room + 1)) - 1;
             }

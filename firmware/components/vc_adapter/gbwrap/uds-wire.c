@@ -8,6 +8,18 @@
 #include <string.h>
 
 static const unsigned kBlockSize[UDS_WIRE_BLOCKS] = {17, 424, 200};
+
+// GB-Link merge: a block's size in the 3DS game's language family. Gen 2's player block is 26 units longer than Gen 1's in every
+// family and is counted as Gen 1's, as it always has been here.
+static unsigned _blockSize(const struct UDSWire* wire) {
+	const unsigned index = wire->blockIndex % UDS_WIRE_BLOCKS;
+	return index == 1 && wire->family == UDS_WIRE_FAMILY_JP ? UDS_WIRE_PLAYER_BLOCK_JP : kBlockSize[index];
+}
+
+// GB-Link merge: the byte of the run that opens the Gen 2 mail block
+static uint8_t _mailRun(const struct UDSWire* wire) {
+	return wire->family == UDS_WIRE_FAMILY_KR ? UDS_WIRE_MAIL_PREAMBLE_KR : UDS_WIRE_MAIL_PREAMBLE_BYTE;
+}
 // GB-Link merge: how many of a player block's or patch lists' last units may be missing when the cartridge's block is let open. A 3DS
 // whose game is player 1 (it joined the room) sends its random-number list without the extra fd a hosting 3DS's has, so the
 // cartridge's list window ends on the first fd of the 3DS's player block, and the rest of that block is one unit short of a whole one
@@ -237,6 +249,10 @@ void udsWireSetGeneration(struct UDSWire* wire, int generation) {
 
 int udsWireGeneration(const struct UDSWire* wire) {
 	return wire->genDetect ? 0 : wire->gen2 ? 2 : 1;
+}
+
+void udsWireSetFamily(struct UDSWire* wire, int family) {
+	wire->family = (uint8_t) family;
 }
 
 // The generation from the cartridge's first sync (see udsWireSetGeneration). A 6x with another nybble (a sync seen first after the
@@ -489,7 +505,7 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 			_rxTake(wire); // the partner of an FE that was stored as data: dropped so that the block does not shift
 			--wire->blockSkip;
 		}
-		while (wire->mailMode && !wire->mailPre && wire->rxCount && wire->rx[wire->rxHead] != UDS_WIRE_MAIL_PREAMBLE_BYTE) {
+		while (wire->mailMode && !wire->mailPre && wire->rxCount && wire->rx[wire->rxHead] != _mailRun(wire)) {
 			_rxTake(wire); // what is left of the 3DS's patch block ahead of its mail: not part of the mail, which begins with its $20 run
 		}
 		if (!wire->rxCount) {
@@ -501,7 +517,7 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 				// is; the tail is cut by as many replies as were late, which is the padding of the patch set). After that a missing reply
 				// is a 00 and the real unit is dropped when it arrives, so what follows stays aligned.
 				wire->preloadFill = true;
-				return wire->mailData ? 0x00 : UDS_WIRE_MAIL_PREAMBLE_BYTE;
+				return wire->mailData ? 0x00 : _mailRun(wire);
 			}
 			if (wire->blockStoring && (wire->blockRemaining == 1 ||
 			    (wire->blockIndex % UDS_WIRE_BLOCKS != 0 && wire->blockRemaining <= UDS_WIRE_BURST_SLACK))) { // GB-Link merge: the slack
@@ -520,7 +536,7 @@ uint8_t udsWirePreload(struct UDSWire* wire) {
 			// The cartridge is ignoring replies until an fd; once it has one it stores what follows, and a reply that is not there
 			// is stored as FE. Hold the fd (the cartridge ignores FE and goes on sending fd) until the whole block is in the buffer,
 			// so that every byte after it can be served.
-			unsigned need = kBlockSize[wire->blockIndex % UDS_WIRE_BLOCKS];
+			unsigned need = _blockSize(wire);
 			if (wire->blockIndex % UDS_WIRE_BLOCKS != 0) {
 				need -= UDS_WIRE_BURST_SLACK; // GB-Link merge
 			}
@@ -709,7 +725,7 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 		uint8_t host = _rxTake(wire);
 		answered = true;
 		if (wire->mailMode) {
-			if (host == UDS_WIRE_MAIL_PREAMBLE_BYTE) {
+			if (host == _mailRun(wire)) {
 				wire->mailPre = true;
 			} else if (wire->mailPre) {
 				wire->mailData = true; // the first byte of mail data after the run
@@ -721,7 +737,7 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 			// This fd ends the cartridge's ignoring: the replies after it are the block.
 			opening = true;
 			wire->blockStoring = true;
-			wire->blockRemaining = kBlockSize[wire->blockIndex % UDS_WIRE_BLOCKS];
+			wire->blockRemaining = _blockSize(wire);
 			wire->blockUnderruns = 0;
 			wire->pending = 0;
 			_trace(wire, "block %u opens, %u units buffered", wire->blockIndex, wire->rxCount);
@@ -822,13 +838,13 @@ static void _pass(struct UDSWire* wire, uint32_t nowMs, uint8_t byte) {
 	} else if (storing && wire->blockDrop && byte == 0xFD) {
 		--wire->blockDrop; // a preamble fd of a block that would otherwise start late (see _alignBlock)
 	} else if (storing || wire->mailMode) {
-		if (wire->master && wire->mailMode && !wire->mailLead && byte == UDS_WIRE_MAIL_PREAMBLE_BYTE) {
+		if (wire->master && wire->mailMode && !wire->mailLead && byte == _mailRun(wire)) {
 			// GB-Link merge: the 3DS stores our mail from one unit before its own $20 run, which comes after its leftovers, and
 			// its mail goes on only once it has a unit of ours for each of its own. A cartridge that clocks itself starts its mail
 			// as soon as its patch lists are over: $20 stand-ins in front of its run make up the difference, so that the 3DS's
 			// window opens inside one unbroken run whatever the exact count, and both streams stay level.
 			for (unsigned i = 0; i < UDS_WIRE_MAIL_LEAD; ++i) {
-				port->queue(port->context, UDS_WIRE_MAIL_PREAMBLE_BYTE);
+				port->queue(port->context, _mailRun(wire));
 			}
 			wire->mailLead = true;
 			_trace(wire, "mail: %u stand-ins in front of the cartridge's own run", UDS_WIRE_MAIL_LEAD);
