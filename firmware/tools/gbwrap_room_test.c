@@ -591,6 +591,7 @@ static size_t beacon_frame(const struct ds *ds, uint8_t *out)
 
 #define GREEN_JP 0x00170D10u    /* Japanese Green */
 #define GOLD_KR 0x00173510u     /* Korean Gold */
+#define RED_JP 0x00170C90u      /* Japanese Red, as a retail 3DS hosts it */
 
 static void test_standalone_languages(void)
 {
@@ -607,6 +608,9 @@ static void test_standalone_languages(void)
     check(gbwrap_ds_room(frame, beacon_frame(gold_jp, frame), NULL) == 2, "and a Japanese Gold room as Gen 2");
     check(gbwrap_ds_room(frame, beacon_frame(gold_kr, frame), NULL) == 2, "and a Korean Gold room as Gen 2");
     check(gbwrap_ds_room(frame, beacon_frame(red, frame), NULL) == 1, "and an English Red room as before");
+    struct ds red_jp = *red;
+    red_jp.comm_id = RED_JP;
+    check(gbwrap_ds_room(frame, beacon_frame(&red_jp, frame), NULL) == 1, "and a Japanese Red room, whose comm id ends in 90");
     struct ds other = *red;
     other.comm_id = 0x00180010u;
     check(gbwrap_ds_room(frame, beacon_frame(&other, frame), NULL) == 0, "but not another game's");
@@ -651,6 +655,18 @@ static void test_standalone_languages(void)
     memset(&s_air, 0, sizeof(s_air));
 }
 
+static void test_page_japanese_red(void)
+{
+    printf("The page trades with a Japanese Red (its room's comm id ends in 90, not 10)\n");
+    reset();
+    struct ds *a = ds_add("red-jp", 1, 1, RED_JP, DS_ACCEPT);
+    page_start();
+    g_watch = a;
+    check(run_until(in_watched_room, 3000), "the board joins its room");
+    check(udsWireGeneration(&s_wire) == 1, "as a Gen 1 game's");
+    check(s_wire.family == UDS_WIRE_FAMILY_JP, "and the wire takes the Japanese blocks");
+}
+
 int main(int argc, char **argv)
 {
     g_verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -666,6 +682,7 @@ int main(int argc, char **argv)
     test_stop_then_start();
     test_stop_scanning();
     test_standalone_languages();
+    test_page_japanese_red();
     printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

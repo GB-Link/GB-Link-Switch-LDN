@@ -889,11 +889,15 @@ export function createVcSide(host) {
         else host.setLine('vc-emu-link-status', blocker ?? 'Ready.');
     }
 
-    // Through this computer the 3DS's room picks the generation
+    // Through this computer the 3DS's room picks the generation. Korea got Gold and Silver only: with Gen 1 picked Korean is not
+    // offered, and a Korean setting shows as the English it plays as (playerCode), kept for Gen 2.
     function renderGamePick(prefix) {
         const locked = busy();
         const select = $(`${prefix}-language`);
-        select.value = String(language());
+        const gen1 = prefix !== 'vc-computer' && s.gen === 1;
+        const korean = select.querySelector(`option[value="${KOREAN}"]`);
+        korean.hidden = korean.disabled = gen1;
+        select.value = String(gen1 && language() === KOREAN ? ENGLISH : language());
         select.disabled = locked;
         if (prefix === 'vc-computer') {
             $('vc-computer-gb-language').value = String(gbLanguage());
