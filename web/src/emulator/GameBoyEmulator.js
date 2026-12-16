@@ -11,6 +11,8 @@
  */
 
 export const GB_KEYS = { A: 1, B: 2, SELECT: 4, START: 8, RIGHT: 16, LEFT: 32, UP: 64, DOWN: 128 };
+// What a link clock handler returns to answer the game's transfer later, with answerLink
+export const LINK_LATER = -2;
 
 const FRAME_MS = 1000 * 70224 / 4194304;
 const MAX_CATCH_UP_FRAMES = 6;
@@ -31,6 +33,7 @@ export class GameBoyEmulator {
     constructor(module) {
         this.m = module;
         this.loaded = false;
+        this.rom = null; // the loaded game's ROM
         this.running = false;
         this.frames = 0;
         this.onSaveChange = null;
@@ -51,6 +54,9 @@ export class GameBoyEmulator {
         this._onVisibility = () => this._schedule();
         this._linkPaced = false;
         this._linkStepping = false;
+        this._linkLater = false; // the link clock handler may hold the game's transfers (LINK_LATER)
+        this._heldSince = 0; // when the game's transfer was held for answerLink
+        this._frameKept = false; // the picture of the last whole frame is already in _image
         this.onResize = null;
     }
 
@@ -72,6 +78,7 @@ export class GameBoyEmulator {
         const rc = m._emu_load(romPtr, rom.length, savePtr, save ? save.length : 0);
         if (savePtr) m._emu_free(savePtr);
         this.loaded = rc === 0;
+        this.rom = this.loaded ? rom : null;
         this.frames = 0;
         if (this._audio) m._emu_set_sample_rate(this._audio.ctx.sampleRate);
         this._applyKeys();
@@ -83,7 +90,9 @@ export class GameBoyEmulator {
         this.stop();
         this._abortLink();
         this.m._emu_unload();
+        this.m.onRomHook = null;
         this.loaded = false;
+        this.rom = null;
     }
 
     reset() {
@@ -118,6 +127,16 @@ export class GameBoyEmulator {
         return this.m._emu_read8(address);
     }
 
+    /**
+     * Hooks the instruction at `offset` in the ROM, as the 3DS's Virtual Console hooks a game: each time the game gets there,
+     * `handler(a)` is given register A and may return its new value (0..255; anything else leaves it) before the instruction
+     * runs. One hook at a time; no handler takes it away. Returns whether the hook is set.
+     */
+    setRomHook(offset, handler = null) {
+        this.m.onRomHook = handler;
+        return this.loaded && this.m._emu_rom_hook(handler ? offset : -1) === 1;
+    }
+
     /** Keys from one input source (keyboard, gamepad, touch...); all sources are OR'ed. */
     setKeys(source, mask) {
         if (mask) this._keySources.set(source, mask);
@@ -147,54 +166,41 @@ export class GameBoyEmulator {
     }
 
     /**
-     * A transfer clocked by someone running in real time (the ESP32 board standing in for the 3DS's side of the cable): the game
-     * runs only until it has shifted the byte, or to the end of its frame, so a transfer takes the game's own time and not a frame.
-     * Resolves with the byte the game shifted out, or null when it did not arm its port within a frame.
-     */
-    exchangeNow(byte) {
-        if (!this.loaded) return Promise.resolve(null);
-        return new Promise((resolve) => {
-            this._linkQueue.push({ byte: byte & 0xFF, resolve, now: true });
-            this._pumpLink();
-        });
-    }
-
-    /**
      * When the game drives the clock itself: handler(byte the game sends) returns the
      * byte it receives, or -1 (it then reads 0x00). Runs inside the frame, so it must
      * not call back into the emulator.
+     * With `later`, it may also return LINK_LATER: the transfer is held, the game waiting
+     * for it as for a slow cable, until answerLink.
      */
-    setLinkClockHandler(handler) {
-        this.m.onLinkClock = handler || null;
+    setLinkClockHandler(handler, later = false) {
+        this._linkLater = !!(handler && later);
+        this.m.onLinkClock = !handler ? null : !later ? handler : (byte) => {
+            const answer = handler(byte);
+            if (answer === LINK_LATER) this._heldSince = performance.now();
+            return answer;
+        };
+    }
+
+    /**
+     * The byte the game receives in the transfer LINK_LATER held. While running, the game goes on at once with the frame the
+     * transfer paused (_runFrames). False when no transfer waits for one.
+     */
+    answerLink(byte) {
+        if (!this.loaded || this.m._emu_link_master_reply(byte & 0xFF) !== 1) return false;
+        if (this.running && this.m._emu_run_until_held(0)) {
+            // A frame that ends here is a frame of the clock's: the clock then runs one less
+            this._nextFrameAt += FRAME_MS;
+            this._frameDone();
+        }
+        return true;
     }
 
     _pumpLink() {
         if (this._linkWaiter || this._linkQueue.length === 0) return;
-        const { byte, resolve, now } = this._linkQueue.shift();
+        const { byte, resolve } = this._linkQueue.shift();
         this._linkWaiter = resolve;
         this.m._emu_link_send(byte);
         if (this._linkPaced) this._stepForLink();
-        else if (now && this.running) this._runLink();
-    }
-
-    // A frame that ends inside is a frame of the clock's: the clock then runs one less.
-    _runLink() {
-        if (this.m._emu_run_link()) {
-            this._nextFrameAt += FRAME_MS;
-            this._frameDone();
-        } else {
-            this._takeLinkResult();
-        }
-    }
-
-    _takeLinkResult() {
-        const result = this.m._emu_link_result();
-        if (result >= 0 && this._linkWaiter) {
-            const resolve = this._linkWaiter;
-            this._linkWaiter = null;
-            resolve(result === LINK_NOT_READY ? null : result);
-            this._pumpLink();
-        }
     }
 
     /**
@@ -233,13 +239,48 @@ export class GameBoyEmulator {
         this._frameDone();
     }
 
+    /**
+     * The run loop's frames, at most `count`; returns how many ran. With a handler that holds transfers (setLinkClockHandler's
+     * `later`), a transfer the game clocked and the link holds pauses them, and answerLink goes on with the frame, so that a
+     * transfer takes the answer's round trip and not the rest of a frame. One held for a frame's time is a slow answer: the game
+     * waits through the frames as for a slow cable.
+     */
+    _runFrames(count) {
+        const m = this.m;
+        let ran = 0;
+        if (!this._linkLater && !m._emu_link_held()) {
+            for (; ran < count && this.running; ran++) this.step();
+            return ran;
+        }
+        while (ran < count && this.running) {
+            if (m._emu_link_held()) {
+                if (performance.now() - this._heldSince < FRAME_MS) break;
+                this.step();
+            } else if (m._emu_run_until_held(1)) {
+                this._frameDone();
+            } else {
+                break;
+            }
+            ran++;
+        }
+        return ran;
+    }
+
     _frameDone() {
         const m = this.m;
         this.frames++;
         const samples = m._emu_audio();
         if (samples > 0 && this._audio) this._pushAudio(m._emu_audio_buffer() >> 1, samples);
-        this._takeLinkResult();
+        const result = m._emu_link_result();
+        if (result >= 0 && this._linkWaiter) {
+            const resolve = this._linkWaiter;
+            this._linkWaiter = null;
+            resolve(result === LINK_NOT_READY ? null : result);
+            this._pumpLink();
+        }
         if (this.frames % SAVE_CHECK_FRAMES === 0) this.checkSave();
+        // A held transfer pauses the next frame part-way, its rows unfinished in the core's buffer: the picture is taken now
+        if (this._linkLater && this._ctx) this._frameKept = this._readFrame();
         this._drawPending = true;
         if (this.onFrame) this.onFrame(this.frames);
     }
@@ -293,14 +334,13 @@ export class GameBoyEmulator {
             this._nextFrameAt = performance.now();
         } else if (!this._audioClock()) {
             const now = performance.now();
-            // Not below 0: frames a link transfer finished early (_runLink) have already moved the clock on
+            // Not below 0: frames a link answer finished (answerLink) have already moved the clock on
             let due = Math.max(0, Math.floor((now - this._nextFrameAt) / FRAME_MS) + 1);
             if (due > MAX_CATCH_UP_FRAMES) {
                 due = MAX_CATCH_UP_FRAMES;
                 this._nextFrameAt = now;
             }
-            for (let i = 0; i < due && this.running; i++) this.step();
-            this._nextFrameAt += due * FRAME_MS;
+            this._nextFrameAt += this._runFrames(due) * FRAME_MS;
         } else {
             this._nextFrameAt = performance.now();
         }
@@ -314,6 +354,7 @@ export class GameBoyEmulator {
         this._canvas = canvas;
         this._ctx = canvas ? canvas.getContext('2d') : null;
         this._image = null;
+        this._frameKept = false;
         this._drawPending = true;
         this._draw();
     }
@@ -321,6 +362,13 @@ export class GameBoyEmulator {
     _draw() {
         if (!this._ctx || !this._drawPending || !this.loaded) return;
         this._drawPending = false;
+        if (!this._frameKept) this._readFrame();
+        this._frameKept = false;
+        this._ctx.putImageData(this._image, 0, 0);
+    }
+
+    /** Copies the core's picture into _image, sized to it. */
+    _readFrame() {
         const m = this.m;
         const w = m._emu_video_width(), h = m._emu_video_height(), stride = m._emu_video_stride();
         if (this._canvas.width !== w || this._canvas.height !== h) {
@@ -337,7 +385,7 @@ export class GameBoyEmulator {
             const row = base + y * stride * 4;
             dst.set(src.subarray(row, row + w * 4), y * w * 4);
         }
-        this._ctx.putImageData(this._image, 0, 0);
+        return true;
     }
 
     // ==================== Sound ====================
@@ -378,7 +426,7 @@ export class GameBoyEmulator {
         a.taken = Math.max(a.taken, taken);
         const target = a.ctx.sampleRate * AUDIO_TARGET_SECONDS;
         let guard = MAX_CATCH_UP_FRAMES;
-        while (a.pushed - a.taken < target && guard-- > 0 && this.running) this.step();
+        while (a.pushed - a.taken < target && guard-- > 0 && this.running && this._runFrames(1)) {}
     }
 
     _pushAudio(offset, samples) {

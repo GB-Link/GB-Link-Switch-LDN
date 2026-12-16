@@ -150,7 +150,9 @@ Silver and Crystal on a Game Boy or Game Boy Color with the Virtual Console rele
    the 3DS's room, for a trade or a battle, and the Game Boy plays Player 1. If the 3DS's
    room was not on the air while the Game Boy talked to the receptionist, the Game Boy
    plays Player 2, and in a battle a turn where both Pokémon are equally fast can put the
-   two games out of step.
+   two games out of step. In Red, Blue and Yellow a battle with a 3DS can also differ on
+   the two screens wherever chance decides, because the 3DS draws its random numbers its
+   own way; Gold, Silver and Crystal are not affected.
 
 The board goes back to the Switch by itself when no Game Boy has come to a receptionist
 within two minutes, or a minute after the Game Boy has left the Cable Club. It does not
@@ -317,10 +319,17 @@ CANCEL; in a ghost battle, pick any action. CANCEL in the trade menu always take
 of it. When the other player cancels, the page says so: pick CANCEL too, then sit at the
 table again to trade.
 
-In battles the 3DS plays Player 2. A Game Boy on a GB-Link with firmware 3.0 or newer plays
-Player 1, through this computer or online. When both games play Player 2 (two 3DSs, or a
-GB-Link with older firmware), a turn where both Pokémon are exactly as fast can put the
-two games out of step.
+In battles the 3DS plays Player 2. A game played in this page plays Player 1, and so does a
+Game Boy on a GB-Link with firmware 3.0 or newer, through this computer or online. When both
+games play Player 2 (two 3DSs, or a GB-Link with older firmware), a turn where both Pokémon
+are exactly as fast can put the two games out of step.
+
+In Red, Blue and Yellow the 3DS does not use the game's own random numbers in a link
+battle: its Virtual Console supplies them. A game played in this page draws the same
+numbers as the 3DS (board firmware 2.3.5 or newer), so the battle is the same on both
+screens. A cartridge cannot do that: when a 3DS battles a Game Boy, or another 3DS through
+this page, misses, critical hits and damage can differ between the two screens. Gold, Silver
+and Crystal are not affected.
 
 ## Repository layout
 

@@ -315,7 +315,7 @@ Type 8 is accepted without a session check and is not acknowledged; type 9 has r
 | `0x14` GB_PEEK | host -> device | `range:1 \| flags:1`: a look at the 3DS's next byte -> GB_PEEKED |
 | `0x82` STATUS | device -> host | `request type:1 \| result:4` (signed, LE; 0 is success) |
 | `0x84` LOG | device -> host | text |
-| `0x90` GB_STATE | device -> host | `room:1 \| session:1 \| phase:1 \| generation:1 \| channel:1 \| comm id:4`, when it changes; `comm id` (2.3.1 on, LE) is the joined room's, 0 before |
+| `0x90` GB_STATE | device -> host | `room:1 \| session:1 \| phase:1 \| generation:1 \| channel:1 \| comm id:4 \| seed:4 \| seeded:1`, when it changes; `comm id` (2.3.1 on, LE) is the joined room's, 0 before; `seed` (2.3.5 on, LE) is the session's battle seed once `seeded` is 1 |
 | `0x91` GB_REPLY | device -> host | `byte:1 \| phase:1`: the byte the 3DS's end shifted back |
 | `0x92` GB_STATS | device -> host | ten counters, every 5 s |
 | `0x93` GB_PICO | device -> host | a GB-Link frame for the GB-Link the host stands in for |
@@ -341,6 +341,14 @@ transfer and its GB_REPLY the 3DS's byte. A host that sends nothing for 10 secon
 taken to have gone, and the link stops; a host sends PING every few seconds while it
 waits. GB_START fails with `0x105` when the board has no 3DS key and `0x106` when the
 title is not a Gen 1 or Gen 2 Pokémon game.
+
+The 3DS gives a Gen 1 game's link battles random numbers of its own in place of the
+ten the two games exchange: the next of `state = state * 0x5D588B656C078965 + 0x269EC3`
+(64 bits; the number is bits 32 to 39), each time the game's BattleRandom returns in a
+link battle. The room's host seeds `state` once a wireless session, and GB_STATE's
+`seed` is that seed. A host that runs the game itself draws the same numbers from it;
+a cartridge cannot, and its Gen 1 battles with a 3DS differ wherever chance decides.
+Gen 2 games keep their exchanged numbers on the 3DS.
 
 GB_PEEK lets a host that clocks at its own pace (bit 4) read what the 3DS's player chose
 before it sends anything of its own, as a trade or battle with another player online needs:

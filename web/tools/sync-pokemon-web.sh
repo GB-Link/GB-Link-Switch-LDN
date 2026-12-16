@@ -30,6 +30,7 @@ src/services/SettingsManager.js
 src/services/TextConversions.js
 src/services/Timers.js
 src/services/TradingProtocol.js
+src/services/VcBattleRandom.js
 src/services/VcBoard.js
 src/services/VcConnection.js
 src/services/VcEmulatorLink.js

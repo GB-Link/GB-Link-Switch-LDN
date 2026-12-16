@@ -20,22 +20,20 @@ export const VC = {
     GB_START: 0x10,   // {flags, title[16] (the cartridge header's, 0x134), name[20] (UTF-16LE)}
     GB_XFER: 0x11,    // {byte the cartridge clocked out} -> GB_REPLY
     GB_STOP: 0x12,
-    GB_PICO: 0x13,    // {a GB-Link frame from the stand-in Pico}
     GB_PEEK: 0x14,    // {sync range, flags (bit 0: answer any other unit)} -> GB_PEEKED
     STATUS: 0x82,     // {request type, result:s32 LE}
     LOG: 0x84,        // {text}
     GB_STATE: 0x90,   // {room, session (0xFF none), wire phase, generation, channel}
     GB_REPLY: 0x91,   // {the slave's byte, wire phase}
     GB_STATS: 0x92,   // 10 x u32 LE
-    GB_PICO_OUT: 0x93, // {a GB-Link frame to the stand-in Pico}
     GB_PEEKED: 0x94,  // {result (PEEK), the 3DS's unit}
 };
 
 // What GB_PEEK found of the 3DS's next unit (uds-wire.h, enum UDSWirePeek)
 export const PEEK = { LEFT: 0, ANSWERED: 1, WAITING: 2, NONE: 3, BUSY: 4 };
 
-// SELF_PACED: the page clocks every transfer at its own pace, as a game does (the trade engine)
-export const GB_START_FLAG = { LOG: 0x01, PICO: 0x02, DETECT: 0x04, SELF_PACED: 0x10 };
+// SELF_PACED: the page clocks every transfer at its own pace, as a game does (the trade engine, the emulated game)
+export const GB_START_FLAG = { LOG: 0x01, DETECT: 0x04, SELF_PACED: 0x10 };
 
 // The wrapper's states, as GB_STATE reports them (uds-room.h, uds-session.h, uds-wire.h).
 export const ROOM = { SCAN: 0, AUTH: 1, EAPOL: 2, JOINED: 3 };
@@ -138,58 +136,6 @@ export class FrameDecoder {
                 session: view.getUint32(6, true),
                 payload: raw.subarray(12, 12 + length),
             });
-        }
-        return frames;
-    }
-}
-
-// A GB-Link frame, the board's words to the Pico it stands in for: 'G' 'B' | channel | length:2 LE | payload
-export const GB_CHANNEL = { COMMAND: 0, DATA: 1, STATUS: 2 };
-
-export function buildGbFrame(channel, payload) {
-    const frame = new Uint8Array(5 + payload.length);
-    frame[0] = 0x47;
-    frame[1] = 0x42;
-    frame[2] = channel;
-    frame[3] = payload.length & 0xff;
-    frame[4] = payload.length >> 8;
-    frame.set(payload, 5);
-    return frame;
-}
-
-/** Incremental parser; the input need not be frame-aligned. */
-export class GbFrameParser {
-    constructor(maxPayload = 512) {
-        this.maxPayload = maxPayload;
-        this.state = 0;
-        this.channel = 0;
-        this.length = 0;
-        this.buffer = null;
-        this.seen = 0;
-    }
-
-    push(bytes) {
-        const frames = [];
-        for (let i = 0; i < bytes.length; i++) {
-            const b = bytes[i];
-            switch (this.state) {
-                case 0: if (b === 0x47) this.state = 1; break;
-                case 1: this.state = b === 0x42 ? 2 : b === 0x47 ? 1 : 0; break;
-                case 2: this.channel = b; this.state = 3; break;
-                case 3: this.length = b; this.state = 4; break;
-                case 4:
-                    this.length |= b << 8;
-                    if (this.length > this.maxPayload) { this.state = 0; break; }
-                    this.buffer = new Uint8Array(this.length);
-                    this.seen = 0;
-                    if (this.length === 0) { frames.push({ channel: this.channel, payload: this.buffer }); this.state = 0; }
-                    else this.state = 5;
-                    break;
-                default:
-                    this.buffer[this.seen++] = b;
-                    if (this.seen >= this.length) { frames.push({ channel: this.channel, payload: this.buffer }); this.state = 0; }
-                    break;
-            }
         }
         return frames;
     }

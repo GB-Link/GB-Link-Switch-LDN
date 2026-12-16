@@ -1,11 +1,11 @@
 /**
  * An ESP32 board with the GB-Link Switch LDN firmware, in its 3DS mode: it joins the 3DS's Virtual Console room over local
  * wireless (with the 3DS key it keeps) and stands in for the 3DS's end of a link cable. The page drives that cable over WebSerial:
- *  - startXfer(): the page clocks every transfer, as a Game Boy that is the master (the trade and battle code: pool, online).
- *  - startPico(): the board clocks and the page answers as the GB-Link Pico it stands in for, behind which the emulated game is
- *    the slave (VcEmulatorLink).
- * Events: 'state' {room, session, phase, gen, channel, commId (the room joined, 0 before; null before firmware 2.3.1)}, 'pico' (a GB-Link frame for the stand-in), 'log' (text), 'stats',
- * 'disconnected'.
+ *  - startXfer(): the page clocks every transfer, as a Game Boy that is the master (the trade and battle code: pool, online; the
+ *    emulated game, VcEmulatorLink).
+ * Events: 'state' {room, session, phase, gen, channel, commId (the room joined, 0 before; null before firmware 2.3.1), seeds (the
+ * firmware tells the session's battle seed, 2.3.5 on), seed (VcBattleRandom's, null while the session has none)}, 'log' (text),
+ * 'stats', 'disconnected'.
  */
 import { KIND, VC, GB_START_FLAG, FrameDecoder, buildFrame } from './VcWire.js?v=108';
 import { setTimer, clearTimer } from './Timers.js?v=108';
@@ -216,13 +216,12 @@ export class VcBoard extends EventTarget {
                 }
                 break;
             }
-            case VC.GB_PICO_OUT:
-                this._emit('pico', body);
-                break;
             case VC.GB_STATE:
                 if (body.length >= 5) {
                     const commId = body.length >= 9 ? new DataView(body.buffer, body.byteOffset + 5, 4).getUint32(0, true) : null;
-                    this.state = { room: body[0], session: body[1], phase: body[2], gen: body[3], channel: body[4], commId };
+                    const seeds = body.length >= 14;
+                    const seed = seeds && body[13] ? new DataView(body.buffer, body.byteOffset + 9, 4).getUint32(0, true) : null;
+                    this.state = { room: body[0], session: body[1], phase: body[2], gen: body[3], channel: body[4], commId, seeds, seed };
                     this._emit('state', this.state);
                 }
                 break;
@@ -357,12 +356,6 @@ export class VcBoard extends EventTarget {
         return this._start(flags, title, name);
     }
 
-    /** The board clocks the cable; the page answers as its GB-Link Pico ('pico' events in, sendPico out). No title: detected. */
-    startPico({ title = '', name, log = false }) {
-        const flags = GB_START_FLAG.PICO | (title ? 0 : GB_START_FLAG.DETECT) | (log ? GB_START_FLAG.LOG : 0);
-        return this._start(flags, title, name);
-    }
-
     /** One transfer the page clocked: resolves with the byte the 3DS's end shifted back and the wire's phase. */
     async xfer(byte) {
         const reply = await this._request(VC.GB_XFER, VC.GB_REPLY, Uint8Array.of(byte & 0xff));
@@ -376,10 +369,6 @@ export class VcBoard extends EventTarget {
     async peek(high, answer = true) {
         const reply = await this._request(VC.GB_PEEK, VC.GB_PEEKED, Uint8Array.of(high & 0xff, answer ? 1 : 0));
         return { result: reply[0], unit: reply[1] };
-    }
-
-    sendPico(frame) {
-        return this._send(VC.GB_PICO, frame).sent;
     }
 
     async stop() {

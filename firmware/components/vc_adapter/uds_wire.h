@@ -73,7 +73,8 @@
 #define UDS_EVT_TXDONE 0x87    /* {acked:u8, length:u16 LE, first bytes of the frame sent} */
 #define UDS_EVT_KEY_INFO 0x88  /* {slot:u8, present:u8} */
 #define UDS_EVT_GB_STATE 0x90  /* {room:u8, session:u8 (0xFF none), wire phase:u8, generation:u8, channel:u8}, on change; GB-Link
-                                  merge: + {comm id:u32 LE} of the room joined (0 before) */
+                                  merge: + {comm id:u32 LE} of the room joined (0 before), + {seed:u32 LE, seeded:u8}: the session's
+                                  battle seed (uds-session.h), once seeded is 1 */
 #define UDS_EVT_GB_REPLY 0x91  /* {slave:u8, wire phase:u8}, echoes the GB_XFER seq */
 #define UDS_EVT_GB_STATS 0x92  /* 10 x u32 LE: beacons, frames sent, frames received, dropped (decrypt, replay, other), tx failed,
                                   units sent, units received, transfers; every 5 s */

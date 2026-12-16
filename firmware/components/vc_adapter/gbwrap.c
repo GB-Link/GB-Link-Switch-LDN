@@ -367,7 +367,7 @@ static struct {
     uint8_t rx[PICO_MAX_PAYLOAD];
 } s_pico;
 
-static uint8_t s_reported[9]; /* GB-Link merge: + the joined room's comm id */
+static uint8_t s_reported[14]; /* GB-Link merge: + the joined room's comm id, the session's battle seed */
 static uint32_t s_last_stats_ms;
 
 /* The screen's copy (gbwrap_get_status), written by the wrapper task. */
@@ -1905,9 +1905,14 @@ static void report_state(void)
     /* GB-Link merge: the room's comm id, which tells its game's generation and language, and for Gen 2 the Trade Center or the
        Colosseum (hosting_start) */
     const uint32_t comm_id = s_air.have_host ? s_air.host.comm_id : 0;
-    uint8_t state[9] = {(uint8_t)s_room.state, s_session_active ? (uint8_t)s_session->state : 0xFF, (uint8_t)s_wire.phase,
-                        (uint8_t)udsWireGeneration(&s_wire), s_air.channel, (uint8_t)comm_id, (uint8_t)(comm_id >> 8),
-                        (uint8_t)(comm_id >> 16), (uint8_t)(comm_id >> 24)};
+    /* GB-Link merge: the session's battle seed, by which a 3DS's Gen 1 game draws its battles' random numbers (uds-session.h): a
+       host that runs the game itself (a page's emulator) draws the same */
+    uint32_t seed = 0;
+    const bool seeded = s_session_active && udsSessionSeed(s_session, &seed);
+    uint8_t state[14] = {(uint8_t)s_room.state, s_session_active ? (uint8_t)s_session->state : 0xFF, (uint8_t)s_wire.phase,
+                         (uint8_t)udsWireGeneration(&s_wire), s_air.channel, (uint8_t)comm_id, (uint8_t)(comm_id >> 8),
+                         (uint8_t)(comm_id >> 16), (uint8_t)(comm_id >> 24), (uint8_t)seed, (uint8_t)(seed >> 8),
+                         (uint8_t)(seed >> 16), (uint8_t)(seed >> 24), seeded};
     if (memcmp(state, s_reported, sizeof(state))) {
         memcpy(s_reported, state, sizeof(state));
         s_send(UDS_EVT_GB_STATE, 0, state, sizeof(state));

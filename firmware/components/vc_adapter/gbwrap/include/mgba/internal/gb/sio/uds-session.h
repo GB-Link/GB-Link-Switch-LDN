@@ -138,6 +138,13 @@ struct UDSSession {
 	unsigned recvCount;
 	bool ackOwed;
 
+	// GB-Link merge: the session's battle seed. The Virtual Console gives a Gen 1 game's link battles random numbers of its own
+	// (a hook on the game's BattleRandom), from a generator the room's host seeds once a session with the 32 bits it stamps on its
+	// units (offset 28, little-endian); the joiner's seeds the same when the host's Start unit (EF, flagged FE) arrives. A host
+	// here seeds with its unitValue as the joiner reads it.
+	bool seeded;
+	uint32_t seed;
+
 	// counters for the status line and the tests
 	unsigned framesSent;
 	unsigned framesReceived;
@@ -170,6 +177,9 @@ void udsSessionFlush(struct UDSSession* session, uint32_t nowMs);
 // GB-Link merge: diagnostic (to be removed): prints the game stream through the first blocks, timed (uds-session.c), a few lines a
 // call once the link has been quiet a while or the session is over.
 void udsSessionDiagPoll(const struct UDSSession* session, uint32_t nowMs, void (*line)(const char* text));
+
+// GB-Link merge: the session's battle seed (struct UDSSession). False while it has none.
+bool udsSessionSeed(const struct UDSSession* session, uint32_t* seed);
 
 // Units received from the host, in order. False when none is waiting.
 bool udsSessionPopUnit(struct UDSSession* session, uint8_t* byte);

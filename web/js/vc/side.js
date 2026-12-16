@@ -24,8 +24,26 @@ const ROOM_STORE = 'gblink-3ds-room';
 const GB_LANGUAGE_STORE = 'gblink-3ds-gb-language';
 // The games' languages, as the trade code numbers them
 const LANGUAGES = [1, 2, 3, 4, 5, 6, 7];
+const JAPANESE = 1;
 const KOREAN = 6;
 const ENGLISH = 2;
+const LANGUAGE_NAMES = { 1: 'Japanese', 2: 'English', 3: 'French', 4: 'Italian', 5: 'German', 6: 'Korean', 7: 'Spanish' };
+// The Western languages in the order of their titles: English, German, French, Spanish, Italian
+const WESTERN = [ENGLISH, 5, 3, 7, 4];
+
+// The language of the game whose room it is, from the title in its comm id (0x0017xxyy, xx the title; PokeUDS games/vc.py): Japan's
+// four Gen 1 titles, then three for each Western language, and in Gen 2 Japan's three, three for each Western language and Korea's
+// Gold and Silver. Null for a title not among them. English and Japanese Red have been seen on the air; the others follow the
+// 3DS's title list.
+function roomLanguage(commId) {
+    const title = (commId >>> 8) & 0xFFFF;
+    if (title >= 0x170C && title <= 0x170F) return JAPANESE;
+    if (title >= 0x1710 && title <= 0x171E) return WESTERN[Math.floor((title - 0x1710) / 3)];
+    if (title >= 0x1723 && title <= 0x1725) return JAPANESE;
+    if (title >= 0x1726 && title <= 0x1734) return WESTERN[Math.floor((title - 0x1726) / 3)];
+    if (title === 0x1735 || title === 0x1736) return KOREAN;
+    return null;
+}
 // The trade code's kinds of status, as this page's tones.
 const TONES = { success: 'good', error: 'bad', warning: 'warn', active: '' };
 
@@ -123,11 +141,24 @@ export function createVcSide(host) {
         const chosen = Number(settings.get('language'));
         return LANGUAGES.includes(chosen) ? chosen : 2;
     };
-    // The Game Boy's game, through this computer: the 3DS's language unless another was picked
-    const gbLanguage = () => {
+    // The Game Boy's game, through this computer: the 3DS's language (`of3ds`) unless another was picked
+    const gbLanguage = (of3ds = language()) => {
         const chosen = Number(host.remembered(GB_LANGUAGE_STORE));
-        return LANGUAGES.includes(chosen) ? chosen : language();
+        return LANGUAGES.includes(chosen) ? chosen : of3ds;
     };
+    // The 3DS's game's language: its room's (roomLanguage), else the one picked. A picked one the room contradicts becomes the
+    // room's, so that the picker shows what the 3DS plays (a Korean pick stays for Gen 2 when a Gen 1 room is English, playerCode).
+    function gameLanguage(room, log) {
+        const picked = language();
+        const ofRoom = room?.commId ? roomLanguage(room.commId) : null;
+        if (!ofRoom) return picked;
+        if (ofRoom !== picked && !(room.gen === 1 && picked === KOREAN && ofRoom === ENGLISH)) {
+            log(`the 3DS's room is a ${LANGUAGE_NAMES[ofRoom]} game's, not ${LANGUAGE_NAMES[picked]} as picked: it plays as ${LANGUAGE_NAMES[ofRoom]}`);
+            settings.set('language', ofRoom);
+            render();
+        }
+        return ofRoom;
+    }
     const verbose = () => Boolean(settings.get('verbose'));
     const busy = () => Boolean(s.run || s.link || s.starting);
 
@@ -253,43 +284,46 @@ export function createVcSide(host) {
         let url = String(settings.get('serverUrl') || SettingsManager.DEFAULTS.serverUrl).replace(/\/+$/, '');
         url += kind === 'pool' ? `/pool${gen}` : kind === 'battle' ? `/bttl${gen}/${room}` : `/link${gen}/${room}`;
         const ws = new m.WebSocketClient();
-        s.notes[what] = { text: 'Connecting to the server…', tone: '' };
-        host.render();
-        try {
-            await ws.connect(url);
-        } catch (error) {
-            host.log('3ds', `the server at ${url} did not answer${error instanceof Error ? `: ${host.describe(error)}` : ''}`);
-            s.notes[what] = { text: 'The trade server did not answer. Try again in a moment.', tone: 'bad' };
-            s.starting = null;
-            host.render();
-            return;
-        }
-        ws.debug = verbose();
-
         const connection = new m.VcConnection(board);
         const log = (text) => host.log('3ds', text);
-        const protocol = playerCode(m, connection, ws, { gen, kind, lang: language(), vc: true, log });
-        if (kind !== 'pool') protocol.room = room;
-
-        const run = { what, kind, players: [protocol], sockets: [ws], connection, headline: 'Host a Cable Club room on the 3DS', hint: '', tone: '', progress: null, turn: null };
-        follow(run, protocol, run);
-        ws.onDisconnect = () => {
-            if (protocol.stopTrade) return;
-            log('the server closed the connection');
-            run.headline = 'The server connection was lost';
-            run.hint = 'Press Start to connect again.';
-            run.tone = 'bad';
-            protocol.stopTrade = true;
-        };
-
+        const run = { what, kind, players: [], sockets: [ws], connection, headline: 'Host a Cable Club room on the 3DS', hint: '', tone: '', progress: null, turn: null, wake: null };
         s.run = run;
         s.starting = null;
         const game = GAMES[gen];
         log(kind === 'pool' ? `the 3DS's ${game} trades with the pool` : `the 3DS's ${game} ${kind === 'battle' ? 'battles' : 'trades'} in room ${room}`);
         host.render();
+        // The 3DS's room first, which tells its game's language; the server once it is joined, as the server closes a connection
+        // that stays quiet while the player sets up the 3DS
         run.done = (async () => {
+            const joined = joinedRoom(board, run);
             try {
                 await connection.start(gen, { log: verbose() });
+                const room3ds = await joined;
+                if (!room3ds) return;
+                const lang = gameLanguage(room3ds, log);
+                Object.assign(run, { headline: 'Connecting to the server…', hint: '' });
+                renderRun(what);
+                try {
+                    await ws.connect(url);
+                } catch (error) {
+                    log(`the server at ${url} did not answer${error instanceof Error ? `: ${host.describe(error)}` : ''}`);
+                    Object.assign(run, { headline: 'The trade server did not answer. Try again in a moment.', tone: 'bad' });
+                    return;
+                }
+                if (run.stopped) return;
+                ws.debug = verbose();
+                const protocol = playerCode(m, connection, ws, { gen, kind, lang, vc: true, log });
+                if (kind !== 'pool') protocol.room = room;
+                run.players = [protocol];
+                follow(run, protocol, run);
+                ws.onDisconnect = () => {
+                    if (protocol.stopTrade) return;
+                    log('the server closed the connection');
+                    run.headline = 'The server connection was lost';
+                    run.hint = 'Press Start to connect again.';
+                    run.tone = 'bad';
+                    protocol.stopTrade = true;
+                };
                 await protocol.startTrade();
             } catch (error) {
                 log(`stopped: ${host.describe(error)}`);
@@ -297,10 +331,11 @@ export function createVcSide(host) {
                 run.hint = '';
                 run.tone = 'bad';
             } finally {
+                run.wake?.();
                 endTurnWait(run);
                 await connection.stop();
                 ws.onDisconnect = null;
-                protocol.stopVEC2Flood?.();
+                for (const player of run.players) player.stopVEC2Flood?.();
                 if (ws.isConnected) ws.disconnect();
                 if (s.run === run) {
                     s.run = null;
@@ -367,8 +402,9 @@ export function createVcSide(host) {
                 const [ws, gbWs] = joinRoom(m.WebSocketClient, gen, kind === 'battle');
                 ws.debug = gbWs.debug = verbose();
                 const inRoom = Boolean(game);
-                const protocol = playerCode(m, connection, ws, { gen, kind, lang: language(), vc: true, log, game });
-                const gbProtocol = playerCode(m, gbLink, gbWs, { gen, kind, lang: gbLanguage(), vc: false, log: gbLog, inRoom });
+                const lang = gameLanguage(room, log);
+                const protocol = playerCode(m, connection, ws, { gen, kind, lang, vc: true, log, game });
+                const gbProtocol = playerCode(m, gbLink, gbWs, { gen, kind, lang: gbLanguage(lang), vc: false, log: gbLog, inRoom });
                 const players = [protocol, gbProtocol];
                 Object.assign(run, { players, sockets: [ws, gbWs] });
                 if (!inRoom) run.gb.headline = 'Go to the Cable Club on the Game Boy';
@@ -459,12 +495,12 @@ export function createVcSide(host) {
         return { kind: met.choice === 'trade' ? 'link' : 'battle', game: met.game };
     }
 
-    // The 3DS's room once the board has joined it, { gen, commId }, or null if the run ends first
+    // The 3DS's room once the board has joined it, { gen, commId (null from firmware before 2.3.1) }, or null if the run ends first
     function joinedRoom(board, run) {
         return new Promise((resolve) => {
             const check = () => {
                 const state = board.state;
-                if (state?.gen === 1 || state?.gen === 2) finish({ gen: state.gen, commId: state.commId });
+                if (state?.room === ROOM.JOINED && (state.gen === 1 || state.gen === 2)) finish({ gen: state.gen, commId: state.commId });
             };
             const finish = (room) => {
                 board.removeEventListener('state', check);

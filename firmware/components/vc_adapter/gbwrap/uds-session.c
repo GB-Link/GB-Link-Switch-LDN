@@ -481,7 +481,11 @@ static void _sendClockSync(struct UDSSession* session, uint32_t nowMs) {
 static void _onUnit(struct UDSSession* session, const uint8_t* payload) {
 	int32_t index = (int32_t) _get32(&payload[8]);
 	int32_t ack = (int32_t) _get32(&payload[12]);
-	// payload[24] is the Game Boy byte; the loss bits, role flags and per-run value are not used on this side yet
+	// payload[24] is the Game Boy byte; the loss bits and role flags are not used on this side yet
+	if (!session->config.host && payload[24] == 0xEF && payload[25] == 0xFE) { // GB-Link merge: the host's Start unit, and its seed
+		session->seed = payload[28] | (payload[29] << 8) | (payload[30] << 16) | ((uint32_t) payload[31] << 24);
+		session->seeded = true;
+	}
 	if ((int32_t) (ack - session->sendAcked) > 0 && (int32_t) (ack - session->sendNext) <= 0) {
 		session->sendAcked = ack;
 	}
@@ -672,7 +676,18 @@ void udsSessionInit(struct UDSSession* session, const struct UDSSessionConfig* c
 	session->sendAcked = UDS_FIRST_INDEX;
 	session->sendFlushed = UDS_FIRST_INDEX;
 	session->recvNext = UDS_FIRST_INDEX;
+	if (config->host) { // GB-Link merge: the seed is ours to give; a unit carries unitValue high byte first
+		session->seed = __builtin_bswap32(config->unitValue);
+		session->seeded = true;
+	}
 	_diagReset(); // GB-Link merge: diagnostic (to be removed)
+}
+
+bool udsSessionSeed(const struct UDSSession* session, uint32_t* seed) { // GB-Link merge
+	if (session->seeded) {
+		*seed = session->seed;
+	}
+	return session->seeded;
 }
 
 void udsSessionStart(struct UDSSession* session, uint32_t nowMs) {

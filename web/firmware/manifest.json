@@ -1,6 +1,6 @@
 {
   "bridge": {
-    "version": "2.3.4",
+    "version": "2.3.5",
     "chips": {
       "ESP32-S3": {
         "tested": true,
