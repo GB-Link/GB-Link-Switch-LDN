@@ -9,6 +9,7 @@
  * once they come, in the order a Game Boy's trade and battle go with any other device's, another 3DS included.
  */
 import { VcGame } from './VcGame.js?v=108';
+import { PokemonNamesForGen } from './TextConversions.js?v=108';
 import { sleep } from './Timers.js?v=108';
 
 const CANCEL = 0x0F;
@@ -76,7 +77,11 @@ function useVcLink(session, link, gen, room, entered = null) {
     session.enterRoom = async function () {
         if (entered) return inRoom(this);
         const name = ROOM_NAME[room];
-        this.onStatus?.('Host a Cable Club room on the 3DS', 'active', `Talk to the Cable Club receptionist on the 3DS and pick the ${name}.`);
+        // Korea got Gold and Silver only: a Korean game that trades as Gen 1 is one of them in the Time Capsule, which has no menu
+        const capsule = gen === 1 && this.language === PokemonNamesForGen.KOREAN_LANGUAGE;
+        this.onStatus?.('Host a Cable Club room on the 3DS', 'active', capsule
+            ? 'Talk to the Time Capsule receptionist on the 3DS.'
+            : `Talk to the Cable Club receptionist on the 3DS and pick the ${name}.`);
         try {
             await game.role();
             this.log('3DS: linked. Waiting at the receptionist…');
@@ -188,8 +193,8 @@ function useVcLink(session, link, gen, room, entered = null) {
 }
 
 /**
- * Puts a trade (GSCTrading, RBYTrading) on the 3DS. `link`: the board (useVcLink). `gen`: the game's generation (1 or 2; a Time
- * Capsule is not offered with the 3DS). `game`: enterVcCableClub's, when the 3DS is already in the Trade Center.
+ * Puts a trade (GSCTrading, RBYTrading) on the 3DS. `link`: the board (useVcLink). `gen`: the generation the game trades as (1 or 2;
+ * a Gen 2 game in the Time Capsule trades as Gen 1). `game`: enterVcCableClub's, when the 3DS is already in the Trade Center.
  */
 export function useVcForTrade(trading, link, gen, { game: entered = null } = {}) {
     const vc = useVcLink(trading, link, gen, ROOM.TRADE, entered);

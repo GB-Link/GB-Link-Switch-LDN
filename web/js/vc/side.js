@@ -11,6 +11,7 @@ import { joinRoom } from './room.js';
 
 const GEN_STORE = 'gblink-3ds-gen';
 const GAMES = { 1: 'Red, Blue or Yellow', 2: 'Gold, Silver or Crystal' };
+const KOREAN_CAPSULE = 'Korean Gold or Silver in the Time Capsule';
 const ROOMS = { link: 'Trade Center', trade: 'Trade Center', battle: 'Colosseum' };
 
 // A Gen 2 room is its game's Trade Center or Colosseum: each language's Gold, Silver and Crystal (three titles from 0x1723 on) host
@@ -141,18 +142,22 @@ export function createVcSide(host) {
         const chosen = Number(settings.get('language'));
         return LANGUAGES.includes(chosen) ? chosen : 2;
     };
+    // Korea got Gold and Silver only: Korean with Gen 1 picked is one of them in the Time Capsule, which only trades
+    const koreanCapsule = () => s.gen === 1 && language() === KOREAN;
+    const onlineKind = () => (koreanCapsule() ? 'link' : s.kind);
     // The Game Boy's game, through this computer: the 3DS's language (`of3ds`) unless another was picked
     const gbLanguage = (of3ds = language()) => {
         const chosen = Number(host.remembered(GB_LANGUAGE_STORE));
         return LANGUAGES.includes(chosen) ? chosen : of3ds;
     };
     // The 3DS's game's language: its room's (roomLanguage), else the one picked. A picked one the room contradicts becomes the
-    // room's, so that the picker shows what the 3DS plays (a Korean pick stays for Gen 2 when a Gen 1 room is English, playerCode).
+    // room's, so that the picker shows what the 3DS plays. A Korean pick stands in Gen 1: Korea got Gold and Silver only, so it is one
+    // of them in the Time Capsule, whose room is not a Korean Gen 1 title's.
     function gameLanguage(room, log) {
         const picked = language();
         const ofRoom = room?.commId ? roomLanguage(room.commId) : null;
-        if (!ofRoom) return picked;
-        if (ofRoom !== picked && !(room.gen === 1 && picked === KOREAN && ofRoom === ENGLISH)) {
+        if (!ofRoom || (room.gen === 1 && picked === KOREAN)) return picked;
+        if (ofRoom !== picked) {
             log(`the 3DS's room is a ${LANGUAGE_NAMES[ofRoom]} game's, not ${LANGUAGE_NAMES[picked]} as picked: it plays as ${LANGUAGE_NAMES[ofRoom]}`);
             settings.set('language', ofRoom);
             render();
@@ -222,7 +227,6 @@ export function createVcSide(host) {
     // `game`: the 3DS's game once it is in the room (cable-club.js); `inRoom`: the Game Boy is too
     function playerCode(m, link, ws, { gen, kind, lang, vc, log, game = null, inRoom = false }) {
         const battle = kind === 'battle';
-        if (gen === 1 && lang === KOREAN) lang = ENGLISH; // Korean is Gold and Silver only
         const options = {
             language: lang,
             profanityFilter: settings.get('profanityFilter'),
@@ -274,7 +278,7 @@ export function createVcSide(host) {
     async function startRun(what) {
         if (busy() || runBlocker(what)) return;
         const gen = s.gen;
-        const kind = what === 'pool' ? 'pool' : s.kind;
+        const kind = what === 'pool' ? 'pool' : onlineKind();
         const room = what === 'online' ? roomCode() : null;
         if (room) host.remember(ROOM_STORE, room);
         const board = await readyBoard(what);
@@ -289,7 +293,7 @@ export function createVcSide(host) {
         const run = { what, kind, players: [], sockets: [ws], connection, headline: 'Host a Cable Club room on the 3DS', hint: '', tone: '', progress: null, turn: null, wake: null };
         s.run = run;
         s.starting = null;
-        const game = GAMES[gen];
+        const game = koreanCapsule() ? KOREAN_CAPSULE : GAMES[gen];
         log(kind === 'pool' ? `the 3DS's ${game} trades with the pool` : `the 3DS's ${game} ${kind === 'battle' ? 'battles' : 'trades'} in room ${room}`);
         host.render();
         // The 3DS's room first, which tells its game's language; the server once it is joined, as the server closes a connection
@@ -925,15 +929,14 @@ export function createVcSide(host) {
         else host.setLine('vc-emu-link-status', blocker ?? 'Ready.');
     }
 
-    // Through this computer the 3DS's room picks the generation. Korea got Gold and Silver only: with Gen 1 picked Korean is not
-    // offered, and a Korean setting shows as the English it plays as (playerCode), kept for Gen 2.
+    // Through this computer the 3DS's room picks the generation. Korea got Gold and Silver only: with Gen 1 picked, Korean is one of
+    // them in the Time Capsule, which trades as Gen 1 with the other languages' games.
     function renderGamePick(prefix) {
         const locked = busy();
         const select = $(`${prefix}-language`);
         const gen1 = prefix !== 'vc-computer' && s.gen === 1;
-        const korean = select.querySelector(`option[value="${KOREAN}"]`);
-        korean.hidden = korean.disabled = gen1;
-        select.value = String(gen1 && language() === KOREAN ? ENGLISH : language());
+        select.querySelector(`option[value="${KOREAN}"]`).textContent = gen1 ? 'Korean (Time Capsule)' : 'Korean';
+        select.value = String(language());
         select.disabled = locked;
         if (prefix === 'vc-computer') {
             $('vc-computer-gb-language').value = String(gbLanguage());
@@ -990,8 +993,10 @@ export function createVcSide(host) {
         if (what === 'pool') return;
         if (what === 'online') {
             for (const button of $('vc-online-kind').children) {
-                button.setAttribute('aria-pressed', String(button.dataset.kind === s.kind));
-                button.disabled = busy();
+                const off = button.dataset.kind === 'battle' && koreanCapsule();
+                button.setAttribute('aria-pressed', String(button.dataset.kind === onlineKind()));
+                button.disabled = busy() || off;
+                button.title = off ? 'The Time Capsule only trades.' : '';
             }
             $('vc-room').disabled = busy();
             $('vc-room-new').disabled = busy();
