@@ -14,7 +14,7 @@
  * checksum is checked during ACE delivery before any specific payload is sent.
  */
 
-import { GEN1_BATTLE_PAYLOAD as P, UNIVERSAL, LOADER, SETUP, LAUNCH, EXIT, OVERLAY } from './Gen1BattlePayload.js?v=108';
+import { GEN1_BATTLE_PAYLOAD as P, UNIVERSAL, LOADER, SETUP, LAUNCH, EXIT, OVERLAY } from './Gen1BattlePayload.js?v=110';
 import { RBYUtils } from './RBYUtils.js?v=108';
 
 const FD = 0xFD;

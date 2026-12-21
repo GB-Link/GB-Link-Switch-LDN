@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 const FD = 0xFD;
 const NO_INPUT = 0xFE;
 const RED_SEED = 0x12345678;
-const EXPECTED_OVERLAY_SHA256 = 'e251c865d739ef07e2dc0fc6a6a5b289657c0d4310d881d4e2a07d84dc6853fb';
+const EXPECTED_OVERLAY_SHA256 = '5af371bc3fe14cb8545bc08ba31329ca85e0bf98bf92f4264d6ce7378e5a3152';
 
 const concat = (...parts) => {
     let length = 0;
@@ -186,7 +186,7 @@ export async function testGen1CartBattle(check) {
     check(P.runtimeTagAddress === 0xCB10 && P.partyBackupSaveBank === 3
         && P.partyBackupSaveAddress === 0xBE1A,
     'runtime tag and healed-party backup constants match setup.asm and exit.asm');
-    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 258 && LAUNCH.length === 71 && EXIT.length === 128 && OVERLAY.length === 6760,
+    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 377 && LAUNCH.length === 71 && EXIT.length === 128 && OVERLAY.length === 6760,
         'generated payload sizes match the manifest');
     check(createHash('sha256').update(OVERLAY).digest('hex') === EXPECTED_OVERLAY_SHA256,
         'generated overlay has the verified SHA-256');

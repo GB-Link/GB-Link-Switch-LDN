@@ -461,7 +461,7 @@ export function createVcSide(host) {
                 const protocol = playerCode(m, connection, ws, { gen, kind, lang, vc: true, log, game });
                 const gbProtocol = playerCode(m, gbLink, gbWs, { gen, kind, lang: gbLanguage(lang), vc: false, log: gbLog, inRoom });
                 if (gen === 1 && kind === 'battle') {
-                    const { Gen1CartBattle } = await import('../../src/services/Gen1CartBattle.js?v=108');
+                    const { Gen1CartBattle } = await import('../../src/services/Gen1CartBattle.js?v=110');
                     const cartBattle = new Gen1CartBattle({
                         gbLink,
                         seed,
