@@ -10,15 +10,17 @@
  * BattleRandom path with the VC generator and saves the ten-byte RNG metadata
  * for rematches in the same session.
  *
- * Supported cartridges: English Pokémon Red and Blue. The cartridge's own ROM
- * checksum is checked during ACE delivery before any specific payload is sent.
+ * Supported cartridges: the stock Gen 1 releases and revisions catalogued in
+ * Gen1BattlePayload.js. The cartridge's own ROM checksum is checked during ACE
+ * delivery before any cartridge-specific payload is sent.
  */
 
-import { GEN1_BATTLE_PAYLOAD as P, UNIVERSAL, LOADER, SETUP, LAUNCH, EXIT, OVERLAY } from './Gen1BattlePayload.js?v=110';
+import { GEN1_BATTLE_PAYLOADS as PAYLOADS, UNIVERSAL } from './Gen1BattlePayload.js?v=112';
 import { RBYUtils } from './RBYUtils.js?v=108';
 
 const FD = 0xFD;
 const NO_INPUT = 0xFE;
+const PARTY_LENGTH = 418;
 const PATCH_LENGTH = 0xC5;
 const RNG_META_LENGTH = 10;
 const ACK_BYTES = 48;
@@ -67,7 +69,7 @@ export function buildAcePrefix() {
     );
 }
 
-/** Confirms the cartridge-specific payload is for English Red or Blue from the ACE checksum exchange. */
+/** Confirms the cartridge-specific payload from the ACE checksum exchange. */
 export function identifyAceRom(replies) {
     if (!replies || replies.length < 8) return null;
     const end = replies.length;
@@ -77,8 +79,9 @@ export function identifyAceRom(replies) {
         const lo = replies[at + 1];
         const safety = replies[at + 2];
         const checksum = (hi << 8) | lo;
-        if (P.supportedChecksums[checksum] && safety === ((hi + lo) & 0x7F)) {
-            return { checksum, name: P.supportedChecksums[checksum] };
+        const payload = PAYLOADS[checksum];
+        if (payload && safety === ((hi + lo) & 0x7F)) {
+            return { checksum, name: payload.name, payload };
         }
     }
     return null;
@@ -123,9 +126,95 @@ export function runtimeTag(seed) {
     return Uint8Array.of(value & 0xFF, (value >>> 8) & 0xFF, (value >>> 16) & 0xFF, (value >>> 24) & 0xFF);
 }
 
+const PARTY_HEADER_LENGTH = 1 + 7 + 6 * 44;
+
+function normalizedName(raw, at, length) {
+    const out = new Uint8Array(11).fill(0x50);
+    if (length === 11) {
+        out.set(raw.subarray(at, at + 11));
+        return out;
+    }
+    if (length !== 6) throw new Error(`Unsupported Gen 1 name length ${length}.`);
+    out.set(raw.subarray(at, at + 5), 0);
+    out[10] = raw[at + 5] ?? 0x50;
+    return out;
+}
+
+function cartridgeName(wire, at, length) {
+    const out = new Uint8Array(length).fill(0x50);
+    if (length === 11) {
+        out.set(wire.subarray(at, at + 11));
+        return out;
+    }
+    out.set(wire.subarray(at, at + 5));
+    out[5] = wire[at + 10] ?? 0x50;
+    return out;
+}
+
+/**
+ * Normalize the trainer name and party stored in cartridge WRAM into the
+ * 418-byte wire layout used by RBY's link protocol. Japanese names are six
+ * bytes in WRAM but occupy eleven-byte slots in the normalized wire image;
+ * the five filler bytes in positions 5-9 are omitted when speaking to a JP
+ * game.
+ */
+export function cartridgePartyToWire(trainerName, partyData, trainerNameLength, monsterNameLength = trainerNameLength) {
+    if (!trainerName || trainerName.length !== trainerNameLength) {
+        throw new Error(`The cartridge trainer name is not ${trainerNameLength} bytes.`);
+    }
+    if (!partyData || partyData.length < 8 + 6 * 44) {
+        throw new Error('The cartridge party is incomplete.');
+    }
+    const expected = PARTY_HEADER_LENGTH + 12 * monsterNameLength;
+    if (partyData.length !== expected) {
+        throw new Error(`The cartridge party is not ${expected} bytes.`);
+    }
+    const wire = new Uint8Array(PARTY_LENGTH);
+    wire.set(normalizedName(trainerName, 0, trainerNameLength), 0);
+    wire.set(partyData.subarray(0, PARTY_HEADER_LENGTH), 11);
+    const otAt = PARTY_HEADER_LENGTH;
+    const nickAt = otAt + 6 * monsterNameLength;
+    for (let i = 0; i < 6; i++) {
+        wire.set(normalizedName(partyData, otAt + i * monsterNameLength, monsterNameLength), 283 + i * 11);
+        wire.set(normalizedName(partyData, nickAt + i * monsterNameLength, monsterNameLength), 349 + i * 11);
+    }
+    return wire;
+}
+
+/**
+ * Convert a normalized 418-byte peer party into the exact buffer launch.asm
+ * copies into this cartridge's WRAM. Japanese cartridges need six-byte names
+ * and do not have space for the last three padding bytes of the wire record.
+ */
+export function wirePartyForCartridge(raw, payload) {
+    if (!raw || raw.length !== PARTY_LENGTH) throw new Error('The 3DS party is not 418 bytes.');
+    const expected = 11 + payload.partyDataLength;
+    if (payload.serialPartyWriteLength !== expected || payload.serialPartyWriteLength > PARTY_LENGTH) {
+        throw new Error(`The ${payload.name} cartridge party does not fit its serial buffer.`);
+    }
+    const out = new Uint8Array(expected);
+    if (payload.trainerNameLength === 11 && payload.monsterNameLength === 11) {
+        out.set(raw.subarray(0, expected), 0);
+        return out;
+    }
+    if (payload.trainerNameLength !== 6 || payload.monsterNameLength !== 6) {
+        throw new Error(`Unsupported cartridge name layout for ${payload.name}.`);
+    }
+    out.set(cartridgeName(raw, 0, 6), 0);
+    out.fill(0x50, 6, 11);
+    out.set(raw.subarray(11, 11 + PARTY_HEADER_LENGTH), 11);
+    const otOut = 11 + PARTY_HEADER_LENGTH;
+    const nickOut = otOut + 6 * 6;
+    for (let i = 0; i < 6; i++) {
+        out.set(cartridgeName(raw, 283 + i * 11, 6), otOut + i * 6);
+        out.set(cartridgeName(raw, 349 + i * 11, 6), nickOut + i * 6);
+    }
+    return out;
+}
+
 /** Makes the wire party and patch sections for FLL1 from a decoded 418-byte party. */
 export function encodeCartridgeParty(raw) {
-    if (!raw || raw.length !== P.partyLength) throw new Error('The cartridge party is not 418 bytes.');
+    if (!raw || raw.length !== PARTY_LENGTH) throw new Error('The cartridge party is not 418 bytes.');
     const wire = Uint8Array.from(raw);
     const patches = new Uint8Array(PATCH_LENGTH);
     RBYUtils.createPatchesData(wire, patches, false);
@@ -149,7 +238,7 @@ export function decodeProtocolParty(protocol) {
     return raw;
 }
 
-const validPartyCount = (raw) => raw && raw.length === P.partyLength && raw[11] >= 1 && raw[11] <= 6;
+const validPartyCount = (raw) => raw && raw.length === PARTY_LENGTH && raw[11] >= 1 && raw[11] <= 6;
 
 /**
  * Orchestrates the payload around two normal RBYBattling instances. The 3DS
@@ -179,6 +268,7 @@ export class Gen1CartBattle {
         this.hofRiskRound = null;
         this.closed = false;
         this.abortingUntil = 0;
+        this.payload = null;
     }
 
     _stopped() {
@@ -343,8 +433,8 @@ export class Gen1CartBattle {
         return replies;
     }
 
-    async _selectSram(bank) {
-        const command = Uint8Array.of(FD, 0, P.sramEnableValue, bank & 0xFF, 0, 0);
+    async _selectSram(bank, payload = this.payload) {
+        const command = Uint8Array.of(FD, 0, payload.sramEnableValue, bank & 0xFF, 0, 0);
         await this._stream(command);
     }
 
@@ -382,9 +472,9 @@ export class Gen1CartBattle {
         await this._stream(Uint8Array.of(FD, 3, aLo, aHi, 0, 0));
     }
 
-    async _installLoader() {
-        const payload = concat(LOADER, repeat(NO_INPUT, ACK_BYTES));
-        await this._stream(payload);
+    async _installLoader(payload) {
+        const sequence = concat(payload.loader, repeat(NO_INPUT, ACK_BYTES));
+        await this._stream(sequence);
     }
 
     async _prepareCartridge(round) {
@@ -408,34 +498,44 @@ export class Gen1CartBattle {
         const aceReplies = await this._stream(buildAcePrefix());
         const rom = identifyAceRom(aceReplies);
         if (!rom) {
-            throw new Error('This stock-cartridge battle supports English Pokémon Red and Blue only. Reset the cartridge to cancel the payload.');
+            throw new Error('This cartridge ROM is not supported by the Gen 1 battle payload. Reset the cartridge to cancel it.');
         }
+        const payload = rom.payload;
+        this.payload = payload;
+        round.payload = payload;
         this.log(`stock cartridge identified as ${rom.name}`);
         round.rom = rom;
 
-        await this._installLoader();
+        await this._installLoader(payload);
         this._status('gb', 'Installing the RNG bridge…', 'Keep the Game Boy at the trade table.', 'active');
 
         // Read saved metadata before setup consumes the matching healed-party
         // backup for a same-room rematch.
-        await this._selectSram(P.rngMetadataSaveBank);
-        const saved = await this._readMemory(P.rngMetadataSaveAddress, RNG_META_LENGTH);
+        await this._selectSram(payload.rngMetadataSaveBank, payload);
+        const saved = await this._readMemory(payload.rngMetadataSaveAddress, RNG_META_LENGTH);
         const state = rngMetadataForBattle(saved, this.seed);
         round.rngMetadata = state;
 
         // setup.asm compares this tag with the healed-party backup left by a
         // prior battle in the same room. A first visit restores from the save.
-        await this._selectSram(0);
-        await this._writeMemory(P.runtimeTagAddress, runtimeTag(this.seed));
+        await this._selectSram(0, payload);
+        await this._writeMemory(payload.runtimeTagAddress, runtimeTag(this.seed));
 
         // setup.asm restores the clean WRAM image written by the receptionist,
         // backs up the Hall of Fame into unused SRAM tails, and returns to the loader.
-        await this._writeMemory(P.setupAddress, SETUP.slice(1));
-        await this._exec(P.setupAddress);
+        await this._writeMemory(payload.setupAddress, payload.setup.slice(1));
+        await this._exec(payload.setupAddress);
         this.hofRiskRound = round;
 
-        await this._selectSram(0);
-        const gbcRaw = await this._readMemory(P.enemyPartyAddress, P.partyLength);
+        await this._selectSram(0, payload);
+        const trainerName = await this._readMemory(payload.enemyPartyAddress, payload.trainerNameLength);
+        const partyData = await this._readMemory(payload.partyDataStartAddress, payload.partyDataLength);
+        const gbcRaw = cartridgePartyToWire(
+            trainerName,
+            partyData,
+            payload.trainerNameLength,
+            payload.monsterNameLength,
+        );
         if (!validPartyCount(gbcRaw)) throw new Error('The Game Boy party could not be read (needed 1–6 Pokémon).');
         round.gbcRaw = gbcRaw;
         const { patches } = encodeCartridgeParty(gbcRaw);
@@ -462,12 +562,16 @@ export class Gen1CartBattle {
         this._status('vc', 'Starting the battle…', 'The stock cartridge is loading the synchronized battle code.', 'active');
         this._status('gb', 'Starting the battle…', '', 'active');
         try {
-            await this._selectSram(0);
-            await this._writeMemory(P.overlayAddress, OVERLAY);
-            await this._writeMemory(P.rngStateAddress, round.rngMetadata);
-            await this._writeMemory(P.serialEnemyPartyAddress, threeDsRaw);
-            await this._writeMemory(P.launchAddress, LAUNCH.slice(1));
-            await this._exec(P.launchAddress);
+            await this._selectSram(0, payload);
+            await this._writeMemory(payload.overlayAddress, payload.overlay);
+            await this._writeMemory(payload.rngStateAddress, round.rngMetadata);
+            await this._writeMemory(payload.exitRuntimeAddress, payload.exit.slice(1));
+            await this._writeMemory(
+                payload.serialEnemyPartyAddress,
+                wirePartyForCartridge(threeDsRaw, payload),
+            );
+            await this._writeMemory(payload.launchAddress, payload.launch.slice(1));
+            await this._exec(payload.launchAddress);
         } catch (error) {
             // Leave restoration to stop()/abort; the loader is still resident.
             throw error;
@@ -487,12 +591,15 @@ export class Gen1CartBattle {
         const deadline = Date.now() + ABORT_WAIT_MS;
         this.abortingUntil = deadline;
         const meta = round?.rngMetadata || initialRngMetadata(this.seed);
+        const payload = round?.payload || this.payload;
+        if (!payload) throw new Error('No cartridge payload has been selected.');
         try {
-            await this._selectSram(0);
-            // The exit routine copies its metadata from wOverworldMap + $1F0.
-            await this._writeMemory(0xC8D8, meta);
-            await this._writeMemory(0xC6E8, EXIT.slice(1));
-            await this._exec(0xC6E8);
+            await this._selectSram(0, payload);
+            // The exit routine copies its metadata from the per-variant WRAM
+            // scratch slot filled by the overlay entry.
+            await this._writeMemory(payload.runtimeStateScratchAddress, meta);
+            await this._writeMemory(payload.exitRuntimeAddress, payload.exit.slice(1));
+            await this._exec(payload.exitRuntimeAddress);
             this.log('restored the cartridge Hall of Fame after an interrupted setup');
         } finally {
             this.abortingUntil = 0;

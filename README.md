@@ -328,12 +328,13 @@ are exactly as fast can put the two games out of step.
 In Red, Blue and Yellow the 3DS does not use the game's own random numbers in a link
 battle: its Virtual Console supplies them. A game played in this page draws the same
 numbers as the 3DS (board firmware 2.3.5 or newer), so the battle is the same on both
-screens. Through this computer, an English Red or Blue stock cartridge can also draw the same
-numbers: with GB-Link firmware 3.0 or newer for passive link mode, the page sends the
-universal ACE payload, installs the RNG overlay, and launches the cartridge into the
-Colosseum battle. English Yellow and localized cartridges are not supported by that payload,
-and a cartridge not launched through this page still differs wherever chance decides. Gold,
-Silver and Crystal are not affected.
+screens. Through this computer, a supported stock Gen 1 cartridge can also draw the same
+numbers: with GB-Link firmware 3.0 or newer for passive link mode, the page reads the
+cartridge checksum, sends that variant's universal ACE and RNG overlay payload, and launches
+the cartridge into the Colosseum battle. The catalogue covers English, French, German,
+Spanish, Italian and Japanese Red, Blue and Yellow releases and revisions; a cartridge not
+launched through this page still differs wherever chance decides. Gold, Silver and Crystal
+are not affected.
 
 ## Repository layout
 

@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 const FD = 0xFD;
 const NO_INPUT = 0xFE;
 const RED_SEED = 0x12345678;
-const EXPECTED_OVERLAY_SHA256 = '5af371bc3fe14cb8545bc08ba31329ca85e0bf98bf92f4264d6ce7378e5a3152';
+const EXPECTED_OVERLAY_SHA256 = 'ac1ffda1ffe3605f91539828200cba1b31ca7fc84a2d640697f83c8553a94a21';
 
 const concat = (...parts) => {
     let length = 0;
@@ -33,9 +33,10 @@ const sampleParty = (count, fill = 0xAA) => {
 };
 
 class FakeCartridgeLink {
-    constructor({ afterBattleRng = null, loader, payload }) {
+    constructor({ afterBattleRng = null, loader, payload, checksum = payload.checksum }) {
         this.loader = loader;
         this.payload = payload;
+        this.checksum = checksum;
         this.passive = true;
         this.ready = false;
         this.bank = 0;
@@ -46,6 +47,8 @@ class FakeCartridgeLink {
         this.loaderInstalled = false;
         this.execs = [];
         this.rngWrites = [];
+        this.exitWrites = [];
+        this.serialPartyWrites = [];
         this.runtimeTags = [];
         this.commands = [];
         this.setupExecuted = false;
@@ -84,7 +87,9 @@ class FakeCartridgeLink {
 
         if (bytes.length === 660) {
             this.aceSent = true;
-            replies.set([0x91, 0xE6, 0x77], replies.length - 3);
+            const hi = (this.checksum >> 8) & 0xFF;
+            const lo = this.checksum & 0xFF;
+            replies.set([hi, lo, (hi + lo) & 0x7F], replies.length - 3);
             return replies;
         }
         if (bytes[0] === this.loader[0] && bytes.length === this.loader.length + 48) {
@@ -104,6 +109,8 @@ class FakeCartridgeLink {
             const payload = bytes.slice(7, 7 + length);
             this._write(address, payload);
             if (address === this.payload.rngStateAddress) this.rngWrites.push(Uint8Array.from(payload));
+            if (address === this.payload.exitRuntimeAddress) this.exitWrites.push(Uint8Array.from(payload));
+            if (address === this.payload.serialEnemyPartyAddress) this.serialPartyWrites.push(Uint8Array.from(payload));
             if (address === this.payload.runtimeTagAddress) this.runtimeTags.push(Uint8Array.from(payload));
             const statusAt = length + 7;
             const sum = payload.reduce((total, byte) => (total + byte) & 0xFFFF, 0);
@@ -171,28 +178,40 @@ export async function testGen1CartBattle(check) {
     const { GbLinkPassive } = await import('../src/services/GbLinkPassive.js');
     const { RBYUtils } = await import('../src/services/RBYUtils.js');
     const { linkMenuChoice } = await import('../src/services/RBYCableClub.js');
-    const P = payload.GEN1_BATTLE_PAYLOAD;
-    const { UNIVERSAL, LOADER, SETUP, LAUNCH, EXIT, OVERLAY } = payload;
+    const catalogue = payload.GEN1_BATTLE_PAYLOADS;
+    const { UNIVERSAL } = payload;
+    const P = Object.values(catalogue).find((variant) => variant.id === 'red_en');
+    const writeVariantCartridge = (link, variant, raw) => {
+        const serialized = bridge.wirePartyForCartridge(raw, variant);
+        link._write(variant.enemyPartyAddress, serialized.subarray(0, variant.trainerNameLength));
+        link._write(variant.partyDataStartAddress, serialized.subarray(11, 11 + variant.partyDataLength));
+        return serialized;
+    };
+    check(P && Object.keys(catalogue).length === 24, 'generated catalogue contains all 24 Gen 1 variants');
+    const { loader: LOADER, setup: SETUP, launch: LAUNCH, exit: EXIT, overlay: OVERLAY } = P;
 
     check(linkMenuChoice(0xD4) === 'trade' && linkMenuChoice(0xD5) === 'battle' && linkMenuChoice(0xD8) === 'cancel',
         'Gen 1 room selection still distinguishes Trade Center, Colosseum and cancel');
 
     // ---- generated payload and fixed interface
 
-    check(P.overlayAddress === 0xA598 && P.overlayEntry === 0xBF52 && P.rngStateAddress === 0xBF32,
-        'payload uses the current SRAM overlay and RNG-state addresses');
-    check(P.rngStateAddress + P.rngStateLength === 0xBF3C && P.overlayEntry >= P.overlayAddress && P.overlayEntry < P.overlayAddress + OVERLAY.length,
+    check(P.overlayAddress === 0xA598 && P.overlayEntry === 0xBED2 && P.rngStateAddress === 0xBDB6,
+        'payload uses the relocated overlay and RNG-state addresses');
+    check(P.rngStateAddress + 5 === P.rngIndexAddress
+        && P.rngStateAddress + P.rngStateLength <= P.overlayEntry
+        && P.overlayEntry >= P.overlayAddress && P.overlayEntry < P.overlayAddress + OVERLAY.length,
         'RNG state and overlay entry stay inside their fixed regions');
     check(P.runtimeTagAddress === 0xCB10 && P.partyBackupSaveBank === 3
         && P.partyBackupSaveAddress === 0xBE1A,
     'runtime tag and healed-party backup constants match setup.asm and exit.asm');
-    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 377 && LAUNCH.length === 71 && EXIT.length === 128 && OVERLAY.length === 6760,
+    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 382 && LAUNCH.length === 85 && EXIT.length === 143 && OVERLAY.length === 6507,
         'generated payload sizes match the manifest');
     check(createHash('sha256').update(OVERLAY).digest('hex') === EXPECTED_OVERLAY_SHA256,
         'generated overlay has the verified SHA-256');
     check(LAUNCH.at(-3) === 0xC3 && (LAUNCH.at(-2) | (LAUNCH.at(-1) << 8)) === P.overlayEntry,
         'battle launcher jumps to the generated overlay entry');
-    check(hex(LAUNCH).includes('ea 37 bf'), 'battle launcher resets the per-battle RNG list index');
+    const rngIndexBytes = `${(P.rngIndexAddress & 0xFF).toString(16).padStart(2, '0')} ${(P.rngIndexAddress >> 8).toString(16).padStart(2, '0')}`;
+    check(hex(LAUNCH).includes(`ea ${rngIndexBytes}`), 'battle launcher resets the per-battle RNG list index');
 
     // ---- ACE and ROM identification
 
@@ -205,18 +224,23 @@ export async function testGen1CartBattle(check) {
         && ace.slice(-4).join() === '1,1,1,0',
     'ACE prefix carries the exact universal payload, checksum request and ROM-specific handoff');
 
-    const redReply = new Uint8Array(660);
-    redReply.set([0x91, 0xE6, 0x77], 640);
+    for (const [key, variant] of Object.entries(catalogue)) {
+        const checksum = Number(key);
+        const hi = checksum >> 8;
+        const lo = checksum & 0xFF;
+        const reply = new Uint8Array(660);
+        reply.set([hi, lo, (hi + lo) & 0x7F], reply.length - 3);
+        check(bridge.identifyAceRom(reply)?.payload.checksum === variant.checksum,
+            `ACE checksum identifies ${variant.name}`);
+    }
     const blueReply = new Uint8Array(660);
-    blueReply.set([0x9D, 0x0A, 0x27], redReply.length - 3);
-    check(bridge.identifyAceRom(redReply)?.name === 'Pokémon Red (English)', 'ACE checksum identifies English Red');
-    check(bridge.identifyAceRom(blueReply)?.name === 'Pokémon Blue (English)', 'ACE checksum identifies English Blue');
+    blueReply.set([0x9D, 0x0A, 0x27], blueReply.length - 3);
     const wrongSafety = Uint8Array.from(blueReply);
     wrongSafety[wrongSafety.length - 1] ^= 1;
     check(bridge.identifyAceRom(wrongSafety) === null, 'ACE checksum rejects a bad safety byte');
-    const yellowLike = new Uint8Array(660);
-    yellowLike.set([0x6C, 0x9E, ((0x6C + 0x9E) & 0x7F)], 657);
-    check(bridge.identifyAceRom(yellowLike) === null, 'ACE checksum rejects unsupported cartridges');
+    const unsupported = new Uint8Array(660);
+    unsupported.set([0xFF, 0xFF, 0x7E], 657);
+    check(bridge.identifyAceRom(unsupported) === null, 'ACE checksum rejects unsupported cartridges');
 
     // ---- RNG metadata continuation and index reset
 
@@ -252,6 +276,35 @@ export async function testGen1CartBattle(check) {
         && fll.subarray(10, 428).every((b, i) => b === encoded.wire[i])
         && fll.subarray(428).every((b, i) => b === encoded.patches[i]),
     'battle FLL positions the patched party and patch list exactly as RBYBattling expects');
+
+    const westernCart = bridge.wirePartyForCartridge(raw, P);
+    check(westernCart.length === P.serialPartyWriteLength && westernCart.every((byte, i) => byte === raw[i]),
+        'Western parties copy into the cartridge serial scratch without the three wire padding bytes');
+    const westernRoundTrip = bridge.cartridgePartyToWire(
+        westernCart.subarray(0, P.trainerNameLength),
+        westernCart.subarray(11),
+        P.trainerNameLength,
+        P.monsterNameLength,
+    );
+    check(westernRoundTrip.slice(0, 415).every((byte, i) => byte === raw[i]),
+        'Western cartridge parties normalize back to the wire layout');
+
+    const japanese = Object.values(catalogue).find((variant) => variant.id === 'yellow_jp_10');
+    const jpWire = sampleParty(2, 0x50);
+    for (const at of [0, 283, 294, 305, 316, 327, 338, 349, 360, 371, 382, 393, 404]) {
+        jpWire.set(Uint8Array.of(0x81, 0x82, 0x83, 0x84, 0x85, 0x50, 0x50, 0x50, 0x50, 0x50, 0x86), at);
+    }
+    const jpSerial = bridge.wirePartyForCartridge(jpWire, japanese);
+    const jpWireAgain = bridge.cartridgePartyToWire(
+        jpSerial.subarray(0, 6),
+        jpSerial.subarray(11),
+        6,
+        6,
+    );
+    check(jpSerial.length === japanese.serialPartyWriteLength && jpSerial.length === 355
+        && jpSerial[5] === 0x86 && jpWireAgain[10] === 0x86
+        && jpWireAgain.slice(0, 415).every((byte, i) => byte === jpWire[i]),
+    'Japanese cartridge parties collapse and expand six-byte names inside their own layout');
 
     // ---- buffered transport keeps the adapter queue bounded
 
@@ -331,7 +384,7 @@ export async function testGen1CartBattle(check) {
         7, ...rng.slice(6),
     );
     const fakeLink = new FakeCartridgeLink({ afterBattleRng: afterFirstBattle, loader: LOADER, payload: P });
-    fakeLink._write(0xD158, cartridge);
+    fakeLink._write(P.enemyPartyAddress, cartridge);
     const bot = new bridge.Gen1CartBattle({ gbLink: { passiveLink: fakeLink }, seed: RED_SEED });
     const vc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
     const gb = new FakeProtocol();
@@ -375,37 +428,89 @@ export async function testGen1CartBattle(check) {
     const randomEcho = await gb.readSection(0, gb.random, true);
     const partyEcho = await gb.readSection(1, threeDs, true);
     const patchEcho = await gb.readSection(2, Uint8Array.from({ length: 197 }, (_, i) => i), true);
-    check(randomEcho.join() === gb.random.join() && partyEcho.join() === cartridge.join()
+    check(randomEcho.join() === gb.random.join()
+        && partyEcho.slice(0, 415).every((byte, i) => byte === cartridge[i])
+        && partyEcho.slice(415).every((byte) => byte === 0)
         && patchEcho.join() === bot.gbRound.gbcPatches.join(),
-    'the Game Boy protocol receives cartridge bytes without a second serial block pass');
+    'the Game Boy protocol receives normalized cartridge bytes without a second serial block pass');
     check(gb.fedSections[1].join() === threeDs.join(), 'the Game Boy protocol queues the 3DS party for BFL verification');
+
+    // ---- every supported language and revision uses its own addresses and layout
+
+    for (const variant of Object.values(catalogue)) {
+        const launchHex = hex(variant.launch);
+        const rngIndexBytes = `${(variant.rngIndexAddress & 0xFF).toString(16).padStart(2, '0')} `
+            + `${(variant.rngIndexAddress >> 8).toString(16).padStart(2, '0')}`;
+        check(variant.loader.length === 256 && variant.overlay.length === variant.overlayLength
+            && variant.rngStateAddress + 5 === variant.rngIndexAddress
+            && variant.rngStateAddress + variant.rngStateLength <= variant.overlayEntry
+            && variant.rngIndexAddress < variant.overlayEntry
+            && variant.overlayEntry < variant.overlayAddress + variant.overlay.length,
+        `${variant.id}: payload sizes and runtime addresses match the manifest`);
+        check(variant.launch.at(-3) === 0xC3
+            && (variant.launch.at(-2) | (variant.launch.at(-1) << 8)) === variant.overlayEntry
+            && launchHex.includes(`ea ${rngIndexBytes}`),
+        `${variant.id}: launcher targets its overlay and resets its RNG index`);
+        check(variant.serialPartyWriteLength === 11 + variant.partyDataLength
+            && variant.partyDataLength === (variant.saveLayout === 'jp' ? 344 : 404),
+        `${variant.id}: serialized party uses the target cartridge layout`);
+
+        const variantCartridge = sampleParty(2, 0x31);
+        const variantLink = new FakeCartridgeLink({ loader: variant.loader, payload: variant });
+        writeVariantCartridge(variantLink, variant, variantCartridge);
+        const variantBot = new bridge.Gen1CartBattle({ gbLink: { passiveLink: variantLink }, seed: RED_SEED });
+        const variantVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
+        const variantGb = new FakeProtocol();
+        variantBot.attach(variantVc, variantGb);
+        const variantVcSit = variantVc.sitToTable();
+        const variantGbSit = variantGb.sitToTable();
+        await variantVcSit;
+        check(await variantVc.bufferedBattle(), `${variant.id}: 3DS buffered party is accepted`);
+        await variantGbSit;
+        check(variantBot.vcRound?.launched
+            && variantLink.serialPartyWrites.at(-1)?.join() === bridge.wirePartyForCartridge(threeDs, variant).join()
+            && variantLink.exitWrites.at(-1)?.join() === variant.exit.slice(1).join()
+            && variantLink.rngWrites.at(-1)?.join() === initial.join(),
+        `${variant.id}: launch writes the target party, RNG state, and launcher`);
+    }
 
     // ---- interrupted setup restores the Hall of Fame and returns to the Trade Center
 
-    const abortLink = new FakeCartridgeLink({ loader: LOADER, payload: P });
-    abortLink._write(0xD158, cartridge);
-    const abortBot = new bridge.Gen1CartBattle({ gbLink: { passiveLink: abortLink }, seed: RED_SEED });
-    const abortVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
-    const abortGb = new FakeProtocol();
-    let peerFllReady;
-    const peerFll = new Promise((resolve) => { peerFllReady = resolve; });
-    let storedFll = null;
-    Object.defineProperty(abortVc, 'storedPeerFll', {
-        get: () => storedFll,
-        set: (value) => { storedFll = value; peerFllReady(); },
-    });
-    abortBot.attach(abortVc, abortGb);
-    const abortedSit = abortGb.sitToTable().catch((caught) => caught);
-    await peerFll;
-    await tick();
-    await abortBot.stop();
-    const stopError = await abortedSit;
-    check(stopError?.isStop === true && abortBot.closed, 'stopping before launch ends the pending cartridge sit as a stop');
-    check(abortLink.execs.at(-1) === 0xC6E8, 'interrupted setup executes the rollback routine');
-    const exitImage = abortLink.wram.slice(0xC6E8 - 0xC000, 0xC6E8 - 0xC000 + EXIT.length - 1);
-    check(exitImage.every((byte, i) => byte === EXIT[i + 1]), 'rollback installs the complete exit routine');
-    const rollbackMeta = abortLink.wram.slice(0xC8D8 - 0xC000, 0xC8D8 - 0xC000 + 10);
-    check(rollbackMeta.join() === initial.join(), 'rollback hands the exit routine the current room metadata');
+    for (const variant of Object.values(catalogue)) {
+        const abortLink = new FakeCartridgeLink({ loader: variant.loader, payload: variant });
+        writeVariantCartridge(abortLink, variant, cartridge);
+        const abortBot = new bridge.Gen1CartBattle({ gbLink: { passiveLink: abortLink }, seed: RED_SEED });
+        const abortVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
+        const abortGb = new FakeProtocol();
+        let peerFllReady;
+        const peerFll = new Promise((resolve) => { peerFllReady = resolve; });
+        let storedFll = null;
+        Object.defineProperty(abortVc, 'storedPeerFll', {
+            get: () => storedFll,
+            set: (value) => { storedFll = value; peerFllReady(); },
+        });
+        abortBot.attach(abortVc, abortGb);
+        const abortedSit = abortGb.sitToTable().catch((caught) => caught);
+        await peerFll;
+        await tick();
+        await abortBot.stop();
+        const stopError = await abortedSit;
+        check(stopError?.isStop === true && abortBot.closed
+            && abortLink.execs.at(-1) === variant.exitRuntimeAddress,
+        `${variant.id}: stopping before launch ends the sit and executes rollback`);
+        const exitImage = abortLink.wram.slice(
+            variant.exitRuntimeAddress - 0xC000,
+            variant.exitRuntimeAddress - 0xC000 + variant.exit.length - 1,
+        );
+        check(exitImage.every((byte, i) => byte === variant.exit[i + 1]),
+            `${variant.id}: rollback installs the complete exit routine`);
+        const rollbackMeta = abortLink.wram.slice(
+            variant.runtimeStateScratchAddress - 0xC000,
+            variant.runtimeStateScratchAddress - 0xC000 + 10,
+        );
+        check(rollbackMeta.join() === initial.join(),
+            `${variant.id}: rollback hands the exit routine the current room metadata`);
+    }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

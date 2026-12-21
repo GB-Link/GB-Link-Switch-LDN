@@ -349,8 +349,8 @@ link battle. The room's host seeds `state` once a wireless session, and GB_STATE
 `seed` is that seed. A host that runs the game itself draws the same numbers from it;
 a stock cartridge without a host-supplied payload cannot, and its Gen 1 battles with a
 3DS differ wherever chance decides. The page's stock-cartridge path uses this seed in a
-relocated battle overlay for English Red and Blue; Gen 2 games keep their exchanged
-numbers on the 3DS.
+relocated battle overlay for every catalogued English, French, German, Spanish, Italian and
+Japanese Gen 1 release/revision; Gen 2 games keep their exchanged numbers on the 3DS.
 
 GB_PEEK lets a host that clocks at its own pace (bit 4) read what the 3DS's player chose
 before it sends anything of its own, as a trade or battle with another player online needs:
