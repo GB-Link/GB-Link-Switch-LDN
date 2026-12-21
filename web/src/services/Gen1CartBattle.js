@@ -1,0 +1,515 @@
+/**
+ * Stock Gen 1 battle support for the 3DS Virtual Console.
+ *
+ * The 3DS runs the Virtual Console's own Gen 1 RNG (seeded once per wireless
+ * session). A stock cartridge normally uses the ten numbers exchanged at the
+ * Cable Club, which cannot reproduce that generator. This module bootstraps
+ * the stock cartridge with Poke Transporter GB's universal ACE payload, loads
+ * a resident RAM loader, installs a relocated battle overlay, and starts the
+ * battle against the party read from the 3DS. The overlay replaces every
+ * BattleRandom path with the VC generator and saves the ten-byte RNG metadata
+ * for rematches in the same session.
+ *
+ * Supported cartridges: English Pokémon Red and Blue. The cartridge's own ROM
+ * checksum is checked during ACE delivery before any specific payload is sent.
+ */
+
+import { GEN1_BATTLE_PAYLOAD as P, UNIVERSAL, LOADER, SETUP, LAUNCH, EXIT, OVERLAY } from './Gen1BattlePayload.js?v=108';
+import { RBYUtils } from './RBYUtils.js?v=108';
+
+const FD = 0xFD;
+const NO_INPUT = 0xFE;
+const PATCH_LENGTH = 0xC5;
+const RNG_META_LENGTH = 10;
+const ACK_BYTES = 48;
+const STOP_POLL_MS = 25;
+const ABORT_WAIT_MS = 2500;
+
+const concat = (...parts) => {
+    let length = 0;
+    for (const part of parts) length += part.length;
+    const out = new Uint8Array(length);
+    let at = 0;
+    for (const part of parts) {
+        out.set(part, at);
+        at += part.length;
+    }
+    return out;
+};
+
+const repeat = (byte, length) => new Uint8Array(length).fill(byte);
+
+const sum16 = (bytes) => {
+    let sum = 0;
+    for (const byte of bytes) sum = (sum + byte) & 0xFFFF;
+    return sum;
+};
+
+const u16 = (value) => [value & 0xFF, (value >> 8) & 0xFF];
+
+/** A command phase as the Gen 1 `Serial_ExchangeBytes` preamble expects it. */
+const exchangeBytes = (bytes) => concat(Uint8Array.of(FD), Uint8Array.from(bytes));
+
+/**
+ * The exact host stream Poke Transporter GB sends to start the universal ACE
+ * payload, recover its cartridge checksum, and start the resident loader.
+ * Kept as a builder so tests can inspect both halves.
+ */
+export function buildAcePrefix() {
+    return concat(
+        repeat(0x00, 4),
+        repeat(FD, 8),
+        UNIVERSAL,
+        repeat(0x00, 4),
+        repeat(FD, 4),
+        repeat(0x01, 3),
+        Uint8Array.of(0x00),
+    );
+}
+
+/** Confirms the cartridge-specific payload is for English Red or Blue from the ACE checksum exchange. */
+export function identifyAceRom(replies) {
+    if (!replies || replies.length < 8) return null;
+    const end = replies.length;
+    const begin = Math.max(0, end - 24);
+    for (let at = end - 3; at >= begin; at--) {
+        const hi = replies[at];
+        const lo = replies[at + 1];
+        const safety = replies[at + 2];
+        const checksum = (hi << 8) | lo;
+        if (P.supportedChecksums[checksum] && safety === ((hi + lo) & 0x7F)) {
+            return { checksum, name: P.supportedChecksums[checksum] };
+        }
+    }
+    return null;
+}
+
+/** First RNG metadata for a room: 40-bit LCG state, index, then the room seed tag. */
+export function initialRngMetadata(seed) {
+    const value = seed >>> 0;
+    const seedBytes = Uint8Array.of(value & 0xFF, (value >>> 8) & 0xFF, (value >>> 16) & 0xFF, (value >>> 24) & 0xFF);
+    const state = new Uint8Array(RNG_META_LENGTH);
+    state.set(seedBytes, 0);
+    state.set(seedBytes, 6);
+    return state;
+}
+
+/** True when saved metadata belongs to this room seed. */
+export function rngMetadataMatches(metadata, seed) {
+    if (!metadata || metadata.length !== RNG_META_LENGTH) return false;
+    const value = seed >>> 0;
+    return metadata[6] === (value & 0xFF)
+        && metadata[7] === ((value >>> 8) & 0xFF)
+        && metadata[8] === ((value >>> 16) & 0xFF)
+        && metadata[9] === ((value >>> 24) & 0xFF);
+}
+
+/**
+ * Continue a matching saved LCG state into a new battle. The 3DS grows its
+ * five-byte state across battles in a room, but each battle's original RNG
+ * list index starts at zero.
+ */
+export function rngMetadataForBattle(saved, seed) {
+    const fresh = initialRngMetadata(seed);
+    const state = rngMetadataMatches(saved, seed) ? Uint8Array.from(saved) : fresh;
+    state.set(fresh.subarray(6), 6);
+    state[5] = 0;
+    return state;
+}
+
+/** The room seed Setup compares with a post-battle party backup. */
+export function runtimeTag(seed) {
+    const value = seed >>> 0;
+    return Uint8Array.of(value & 0xFF, (value >>> 8) & 0xFF, (value >>> 16) & 0xFF, (value >>> 24) & 0xFF);
+}
+
+/** Makes the wire party and patch sections for FLL1 from a decoded 418-byte party. */
+export function encodeCartridgeParty(raw) {
+    if (!raw || raw.length !== P.partyLength) throw new Error('The cartridge party is not 418 bytes.');
+    const wire = Uint8Array.from(raw);
+    const patches = new Uint8Array(PATCH_LENGTH);
+    RBYUtils.createPatchesData(wire, patches, false);
+    return { wire, patches };
+}
+
+export function buildPartyFll(raw) {
+    const { wire, patches } = encodeCartridgeParty(raw);
+    const fll = new Uint8Array(10 + wire.length + patches.length);
+    // The random section in FLL1 is ignored by buffered P1/P2 battle setup; P1R carries it.
+    fll.set(wire, 10);
+    fll.set(patches, 10 + wire.length);
+    return fll;
+}
+
+/** Decoded own party from a completed buffered battle setup. */
+export function decodeProtocolParty(protocol) {
+    const sections = protocol.ownPokemon.createTradingData(protocol.SPECIAL_SECTIONS_LEN);
+    const raw = Uint8Array.from(sections[1]);
+    RBYUtils.applyPatches(raw, sections[2], false);
+    return raw;
+}
+
+const validPartyCount = (raw) => raw && raw.length === P.partyLength && raw[11] >= 1 && raw[11] <= 6;
+
+/**
+ * Orchestrates the payload around two normal RBYBattling instances. The 3DS
+ * stays in the Colosseum and the cartridge stays in the Trade Center for ACE;
+ * the cartridge is launched directly into the battle once the 3DS party is
+ * available. After that, the ordinary buffered action relay carries each turn.
+ */
+export class Gen1CartBattle {
+    constructor({ gbLink, seed, session = null, stopped = () => false, onStatus = null, log = () => {} }) {
+        if (!gbLink?.passiveLink) {
+            throw new Error('Stock Gen 1 battles need the GB-Link passive link (firmware 3.0 or newer).');
+        }
+        if (seed === null || seed === undefined) {
+            throw new Error('The GB-Link board did not report the virtual session battle seed.');
+        }
+        this.passive = gbLink.passiveLink;
+        this.seed = seed >>> 0;
+        this.session = session;
+        this.externalStopped = stopped;
+        this.onStatus = onStatus;
+        this.log = log;
+        this.vc = null;
+        this.gb = null;
+        this.round = null;
+        this.vcRound = null;
+        this.gbRound = null;
+        this.hofRiskRound = null;
+        this.closed = false;
+        this.abortingUntil = 0;
+    }
+
+    _stopped() {
+        if (this.abortingUntil && Date.now() < this.abortingUntil) return false;
+        return this.closed || this.externalStopped() || Boolean(this.vc?.stopTrade || this.gb?.stopTrade);
+    }
+
+    _status(side, headline, hint = '', tone = '') {
+        this.onStatus?.(side, { headline, hint, tone });
+    }
+
+    _makeRound(number) {
+        let releaseGate;
+        let resolveParty;
+        let rejectParty;
+        let resolveNext;
+        const round = {
+            number,
+            vcUsed: false,
+            gbUsed: false,
+            vcDone: false,
+            gbDone: false,
+            vcGate: new Promise((resolve) => { releaseGate = resolve; }),
+            vcParty: new Promise((resolve, reject) => { resolveParty = resolve; rejectParty = reject; }),
+            next: new Promise((resolve) => { resolveNext = resolve; }),
+            revealVcGate: () => releaseGate(),
+            giveVcParty: (party) => resolveParty(party),
+            failVcParty: (error) => rejectParty(error),
+            resolveNext: (next) => resolveNext(next),
+        };
+        return round;
+    }
+
+    async _takeRound(side) {
+        if (!this.round) this.round = this._makeRound(0);
+        while (this.round[`${side}Used`]) this.round = await this.round.next;
+        this.round[`${side}Used`] = true;
+        return this.round;
+    }
+
+    _finishSide(round, side) {
+        if (!round || round[`${side}Done`]) return;
+        round[`${side}Done`] = true;
+        if (!(round.vcDone && round.gbDone)) return;
+        // The overlay's exit routine restored the Hall of Fame before the game
+        // returned to the room, so only a round that never reached battle is
+        // eligible for the emergency restore below.
+        if (this.hofRiskRound === round) this.hofRiskRound = null;
+        round.resolveNext(this._makeRound(round.number + 1));
+    }
+
+    /** Attach the cartridge-specific gates to already-constructed RBYBattling instances. */
+    attach(vcProtocol, gbProtocol) {
+        this.vc = vcProtocol;
+        this.gb = gbProtocol;
+
+        const vcSit = vcProtocol.sitToTable.bind(vcProtocol);
+        const vcBuffered = vcProtocol.bufferedBattle.bind(vcProtocol);
+        const vcDoBattle = vcProtocol.doBattle.bind(vcProtocol);
+        const gbSit = gbProtocol.sitToTable.bind(gbProtocol);
+        const gbRead = gbProtocol.readSection.bind(gbProtocol);
+        const gbDoBattle = gbProtocol.doBattle.bind(gbProtocol);
+        const gbRandom = gbProtocol.getRandomBattle.bind(gbProtocol);
+        const gbSendP1 = gbProtocol.sendP1RandomData.bind(gbProtocol);
+        this._gbRandom = gbRandom;
+        this._gbSendP1 = gbSendP1;
+
+        vcProtocol.sitToTable = async (initialSending = 0) => {
+            if (!this.vcRound || this.vcRound.vcDone) this.vcRound = await this._takeRound('vc');
+            const round = this.vcRound;
+            await round.vcGate;
+            return vcSit(initialSending);
+        };
+
+        gbProtocol.sitToTable = async () => {
+            if (!this.gbRound || this.gbRound.gbDone) this.gbRound = await this._takeRound('gb');
+            const round = this.gbRound;
+            await this._prepareCartridge(round);
+            return true;
+        };
+
+        vcProtocol.bufferedBattle = async () => {
+            const round = this.vcRound;
+            try {
+                const valid = await vcBuffered();
+                const party = decodeProtocolParty(vcProtocol);
+                if (validPartyCount(party)) round?.giveVcParty(party);
+                else if (valid) throw new Error('The 3DS party could not be decoded.');
+                return valid;
+            } catch (error) {
+                round?.failVcParty(error);
+                throw error;
+            }
+        };
+
+        gbProtocol.readSection = async (index, dataToSend, skipSync) => {
+            const round = this.gbRound;
+            if (!round) return gbRead(index, dataToSend, skipSync);
+            if (index === 0) {
+                const random = new Uint8Array(gbProtocol.lastRandom || []);
+                gbProtocol.fedSections[0] = random;
+                return random;
+            }
+            if (index === 1) {
+                gbProtocol.fedSections[1] = Uint8Array.from(dataToSend || []);
+                return Uint8Array.from(round.gbcRaw);
+            }
+            if (index === 2) {
+                gbProtocol.fedSections[2] = Uint8Array.from(dataToSend || []);
+                return Uint8Array.from(round.gbcPatches);
+            }
+            return gbRead(index, dataToSend, skipSync);
+        };
+
+        gbProtocol.getRandomBattle = async () => {
+            if (this.gbRound?.randomList) return new Uint8Array(this.gbRound.randomList);
+            return gbRandom();
+        };
+        // P1R is sent before the VC protocol waits for it; its normal setup branch
+        // must not send it a second time.
+        gbProtocol.sendP1RandomData = () => {};
+
+        vcProtocol.doBattle = async (close = false) => {
+            const round = this.vcRound;
+            try {
+                return await vcDoBattle(close);
+            } finally {
+                // The first buffered pass is the protocol's placeholder party; only
+                // the real pass (close === false) finishes this room's round.
+                if (!close) this._finishSide(round, 'vc');
+            }
+        };
+
+        gbProtocol.doBattle = async (close = false) => {
+            const round = this.gbRound;
+            try {
+                return await gbDoBattle(close);
+            } finally {
+                this._finishSide(round, 'gb');
+            }
+        };
+
+        return this;
+    }
+
+    async _waitFor(promise) {
+        let settled = false;
+        let value;
+        let failure = null;
+        promise.then((result) => { settled = true; value = result; }, (error) => { settled = true; failure = error; });
+        while (!settled) {
+            if (this._stopped()) throw Object.assign(new Error('Gen 1 battle stopped'), { isStop: true });
+            await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+        }
+        if (failure) throw failure;
+        return value;
+    }
+
+    async _stream(bytes, stopped = () => this._stopped()) {
+        const replies = await this.passive.writeBuffered(bytes, stopped);
+        if (!replies) throw Object.assign(new Error('Gen 1 battle stopped'), { isStop: true });
+        return replies;
+    }
+
+    async _selectSram(bank) {
+        const command = Uint8Array.of(FD, 0, P.sramEnableValue, bank & 0xFF, 0, 0);
+        await this._stream(command);
+    }
+
+    async _writeMemory(address, data) {
+        const bytes = Uint8Array.from(data);
+        const [aLo, aHi] = u16(address);
+        const [lLo, lHi] = u16(bytes.length);
+        const header = Uint8Array.of(FD, 1, aLo, aHi, lLo, lHi);
+        const payload = exchangeBytes(bytes);
+        const status = exchangeBytes([0, 0, 0, 0, 0]);
+        const replies = await this._stream(concat(header, payload, status));
+        const statusAt = header.length + payload.length;
+        const result = replies.subarray(statusAt + 2, statusAt + 6);
+        const checksum = result[1] | (result[2] << 8);
+        if (result.length !== 4 || result[0] !== 0 || checksum !== sum16(bytes)) {
+            throw new Error(`The cartridge rejected a write to $${address.toString(16).padStart(4, '0')}.`);
+        }
+        return result;
+    }
+
+    async _readMemory(address, length) {
+        const [aLo, aHi] = u16(address);
+        const [lLo, lHi] = u16(length);
+        const header = Uint8Array.of(FD, 2, aLo, aHi, lLo, lHi);
+        // Serial_ExchangeBytes stores one reply after the initial FD and one
+        // trailing transfer; `length + 1` further zeros also keep the cartridge
+        // clocking until the last requested byte has arrived.
+        const fillers = concat(Uint8Array.of(FD), repeat(0x00, length + 1));
+        const replies = await this._stream(concat(header, fillers));
+        return Uint8Array.from(replies.subarray(header.length + 2, header.length + 2 + length));
+    }
+
+    async _exec(address) {
+        const [aLo, aHi] = u16(address);
+        await this._stream(Uint8Array.of(FD, 3, aLo, aHi, 0, 0));
+    }
+
+    async _installLoader() {
+        const payload = concat(LOADER, repeat(NO_INPUT, ACK_BYTES));
+        await this._stream(payload);
+    }
+
+    async _prepareCartridge(round) {
+        this._status('gb', 'Go to the trade table on the Game Boy',
+            'In the Trade Center, sit at the trade table and press A. Keep the Game Boy on the Please wait screen.', 'active');
+        this._status('vc', 'Sit at the battle table on the 3DS',
+            'The 3DS stays in the Colosseum while the stock cartridge receives its code.', 'active');
+
+        const passive = this.passive;
+        await passive.setIdleByte(NO_INPUT);
+        await passive.restart();
+
+        // The table's first sync is 0x60; the cart then sends FD at its block
+        // preamble, where the ACE stream starts.
+        for (;;) {
+            const answer = await passive.exchange(0x60, () => this._stopped());
+            if (answer === null) throw Object.assign(new Error('Gen 1 battle stopped'), { isStop: true });
+            if (answer === FD) break;
+        }
+
+        const aceReplies = await this._stream(buildAcePrefix());
+        const rom = identifyAceRom(aceReplies);
+        if (!rom) {
+            throw new Error('This stock-cartridge battle supports English Pokémon Red and Blue only. Reset the cartridge to cancel the payload.');
+        }
+        this.log(`stock cartridge identified as ${rom.name}`);
+        round.rom = rom;
+
+        await this._installLoader();
+        this._status('gb', 'Installing the RNG bridge…', 'Keep the Game Boy at the trade table.', 'active');
+
+        // Read saved metadata before setup consumes the matching healed-party
+        // backup for a same-room rematch.
+        await this._selectSram(P.rngMetadataSaveBank);
+        const saved = await this._readMemory(P.rngMetadataSaveAddress, RNG_META_LENGTH);
+        const state = rngMetadataForBattle(saved, this.seed);
+        round.rngMetadata = state;
+
+        // setup.asm compares this tag with the healed-party backup left by a
+        // prior battle in the same room. A first visit restores from the save.
+        await this._selectSram(0);
+        await this._writeMemory(P.runtimeTagAddress, runtimeTag(this.seed));
+
+        // setup.asm restores the clean WRAM image written by the receptionist,
+        // backs up the Hall of Fame into unused SRAM tails, and returns to the loader.
+        await this._writeMemory(P.setupAddress, SETUP.slice(1));
+        await this._exec(P.setupAddress);
+        this.hofRiskRound = round;
+
+        await this._selectSram(0);
+        const gbcRaw = await this._readMemory(P.enemyPartyAddress, P.partyLength);
+        if (!validPartyCount(gbcRaw)) throw new Error('The Game Boy party could not be read (needed 1–6 Pokémon).');
+        round.gbcRaw = gbcRaw;
+        const { patches } = encodeCartridgeParty(gbcRaw);
+        round.gbcPatches = patches;
+
+        // The two buffered battle state machines need the same P1R random list.
+        // The cartridge RNG itself is seeded from the 3DS session seed, so this
+        // list only feeds BFL verification and the 3DS's ignored list buffer.
+        const randomList = await this._gbRandom();
+        if (!randomList || randomList.length !== 10) throw new Error('The battle room did not supply its random list.');
+        round.randomList = Uint8Array.from(randomList);
+        this.gbRound = round;
+        this._gbSendP1(round.randomList);
+
+        this.vc.storedPeerFll = buildPartyFll(gbcRaw);
+        this._status('vc', 'Sit at the battle table on the 3DS',
+            'The game will use the cartridge party once both games sit at their tables.', 'active');
+        round.revealVcGate();
+
+        const threeDsRaw = await this._waitFor(round.vcParty);
+        if (!validPartyCount(threeDsRaw)) throw new Error('The 3DS party could not be prepared for the cartridge.');
+        round.threeDsRaw = threeDsRaw;
+
+        this._status('vc', 'Starting the battle…', 'The stock cartridge is loading the synchronized battle code.', 'active');
+        this._status('gb', 'Starting the battle…', '', 'active');
+        try {
+            await this._selectSram(0);
+            await this._writeMemory(P.overlayAddress, OVERLAY);
+            await this._writeMemory(P.rngStateAddress, round.rngMetadata);
+            await this._writeMemory(P.serialEnemyPartyAddress, threeDsRaw);
+            await this._writeMemory(P.launchAddress, LAUNCH.slice(1));
+            await this._exec(P.launchAddress);
+        } catch (error) {
+            // Leave restoration to stop()/abort; the loader is still resident.
+            throw error;
+        }
+        round.launched = true;
+        if (this.hofRiskRound === round) this.hofRiskRound = null;
+        this._status('vc', 'In battle', 'Choose moves on the 3DS; the Game Boy chooses on its own screen.', 'good');
+        this._status('gb', 'In battle', 'Choose moves on the Game Boy.', 'good');
+    }
+
+    /**
+     * Best-effort recovery if a setup-installed cartridge is stopped before the
+     * battle launcher runs. The exit routine restores the Hall of Fame from the
+     * three SRAM backups and returns cleanly to the Trade Center.
+     */
+    async _abortBeforeBattle(round) {
+        const deadline = Date.now() + ABORT_WAIT_MS;
+        this.abortingUntil = deadline;
+        const meta = round?.rngMetadata || initialRngMetadata(this.seed);
+        try {
+            await this._selectSram(0);
+            // The exit routine copies its metadata from wOverworldMap + $1F0.
+            await this._writeMemory(0xC8D8, meta);
+            await this._writeMemory(0xC6E8, EXIT.slice(1));
+            await this._exec(0xC6E8);
+            this.log('restored the cartridge Hall of Fame after an interrupted setup');
+        } finally {
+            this.abortingUntil = 0;
+            this.hofRiskRound = null;
+        }
+    }
+
+    /** Called when the run ends. Never interrupts a battle already launched; its own exit restores the save. */
+    async stop() {
+        this.closed = true;
+        const round = this.hofRiskRound;
+        if (!round || round.launched || !this.passive) return;
+        try {
+            await this._abortBeforeBattle(round);
+        } catch (error) {
+            this.log(`could not restore the cartridge automatically: ${error.message}`);
+        }
+    }
+}
+

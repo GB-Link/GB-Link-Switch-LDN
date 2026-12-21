@@ -30,6 +30,10 @@ const CHUNK_BYTES = 56;
 const READ_CHUNK = 60;
 const QUERY_TIMEOUT_MS = 1000;
 const POLL_MS = 10;
+// Firmware 3.0 keeps 1023 bytes for the game and 24 host packets. Keeping 900 bytes in flight
+// lets the page refill while the Game Boy clocks without reaching either limit.
+const STREAM_BYTES = 900;
+const STREAM_WAIT_MS = 100;
 // The game stops clocking one byte before the end of our block: once only that one
 // is left for this long, the section is through
 const LAST_BYTE_MS = 1000;
@@ -114,6 +118,41 @@ export class GbLinkPassive {
             const answer = this._bytes.shift();
             if (--this._unanswered === 0) return answer;
         }
+    }
+
+    /**
+     * Sends a byte stream while the Game Boy clocks it, keeping the adapter's queue fed and
+     * returning the Game Boy's byte from each transfer. This is the same full-duplex stream a
+     * real link carries; the page can supply a fixed ACE or loader command without a round trip
+     * per byte. Any bytes already received belong to an earlier exchange.
+     */
+    async writeBuffered(data, isStopped = () => false) {
+        if (this._bytes.length) throw new Error('The passive link has unread bytes before a buffered transfer');
+        const bytes = Uint8Array.from(data);
+        const received = new Uint8Array(bytes.length);
+        let written = 0;
+        let got = 0;
+
+        const topUp = async () => {
+            while (written < bytes.length && written - got < STREAM_BYTES && !isStopped()) {
+                const count = Math.min(CHUNK_BYTES, bytes.length - written, STREAM_BYTES - (written - got));
+                await this.transport.writeBytes(bytes.subarray(written, written + count));
+                written += count;
+            }
+        };
+
+        await topUp();
+        while (got < received.length && !isStopped()) {
+            const frame = await this._readFrame(STREAM_WAIT_MS);
+            if (frame) {
+                for (const byte of frame) {
+                    if (got < received.length) received[got++] = byte;
+                    else this._bytes.push(byte);
+                }
+            }
+            await topUp();
+        }
+        return isStopped() || got < received.length ? null : received;
     }
 
     /**

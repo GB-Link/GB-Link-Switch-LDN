@@ -1,7 +1,8 @@
 #!/bin/sh
 # The 3DS side of this page plays Gen 1 and Gen 2 with the trade, battle and emulator code of the Pokémon page
-# (https://github.com/GB-Link/gb-pokemon-web). Its files are copied here unchanged, at the paths they have there, so
-# that their own imports and the data they fetch (/data/...) resolve as they do on that page.
+# (https://github.com/GB-Link/gb-pokemon-web). Its files are copied here at the paths they have there, so that their
+# own imports and the data they fetch (/data/...) resolve as they do on that page. GbLinkPassive.js is local because
+# the stock-cartridge Gen 1 path adds writeBuffered().
 #
 # Usage: web/tools/sync-pokemon-web.sh [path to gblink-pokemon-web]   (default: next to this repository)
 set -eu
@@ -10,7 +11,6 @@ from=${1:-$web/../../gblink-pokemon-web}
 from=$(cd "$from" && pwd)
 
 files="
-src/services/GbLinkPassive.js
 src/services/GSCBattling.js
 src/services/GSCChecks.js
 src/services/GSCJPMailConverter.js

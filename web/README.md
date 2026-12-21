@@ -72,9 +72,12 @@ partner that stops answering.
    board has joined the 3DS's room, the page links the two games for that room's generation,
    and in Gold, Silver and Crystal for its Trade Center or Colosseum, as two players in a room
    on https://pokemon.gblink.io would be, with no server. In Red, Blue and Yellow both consoles
-   wait at the Cable Club menu: the first player to pick decides, and the other console
-   follows. With GB-Link firmware 3.0 or newer the Game Boy plays Player 1 in battles. After
-   *Stop* the board goes back to its Switch mode.
+   wait at the Cable Club menu, and the 3DS picks the room first; the Game Boy goes to the
+   Trade Center. For an English Red or Blue stock-cartridge battle, the page sends the
+   universal ACE payload through that Trade Center entry, installs the RNG overlay, and launches
+   the cartridge while the 3DS stays in the Colosseum. This needs GB-Link firmware 3.0 or
+   newer for passive mode and 2.3.5 or newer for the 3DS session seed. After *Stop* the board
+   goes back to its Switch mode.
    *Standalone*: no computer is needed. The board, in its Switch mode, hears the 3DS's room
    and switches to its 3DS mode by itself.
 
@@ -144,8 +147,9 @@ firmware/tools/package_web.py
 | `js/cable/` | Ruby and Sapphire: the adapter's cable mode and the translation to the Switch's wireless (`translator.js` is MPL-2.0, ported from [mgba_LDN](https://github.com/Gr3nSkyDragon/mgba_LDN)) |
 | `js/emu/` | The page's emulator: the game and its screen, sound and keys, the games kept in the browser, its wireless adapter (`wireless.js`) and its link cable (`cable.js`); the emulator itself is built into `emulator/` from [`../emulator`](../emulator/README.md) |
 | `js/vc/side.js` | the 3DS side: the game in the page linked with the 3DS, the pool and online runs, and the Game Boy through this computer |
-| `js/vc/room.js`, `js/vc/gblink-connection.js`, `js/vc/cable-club.js` | the Game Boy through this computer: the two players' room in the page, the GB-Link as the trade code's link to the Game Boy, and Red, Blue and Yellow's Cable Club menu, where the first player's pick goes for both |
-| `src/`, `data/`, `emulator/mgba-gb.*` | the 3DS side's trade, battle and Game Boy emulator code and its data, copied unchanged from gb-pokemon-web by `tools/sync-pokemon-web.sh` |
+| `js/vc/room.js`, `js/vc/gblink-connection.js` | the Game Boy through this computer: the two players' room in the page and the GB-Link as the trade code's link to the Game Boy |
+| `src/services/Gen1CartBattle.js`, `src/services/Gen1BattlePayload.js` | the stock-cartridge Gen 1 battle state machine and generated ACE/overlay payload, run through `js/vc/side.js` |
+| `src/`, `data/`, `emulator/mgba-gb.*` | the 3DS side's trade, battle and Game Boy emulator code and its data, copied from gb-pokemon-web by `tools/sync-pokemon-web.sh`; `src/services/GbLinkPassive.js` is maintained here with the buffered stream writer |
 | `js/gift/` | Mystery Gift: the group the Switch joins as a friend, the gift exchange (from [gblink-wondercards](https://github.com/GB-Link/gblink-wondercards)) and the cards; `team.js` and `rom-checks.js` are written by `cards/build.mjs`, `verify.js` makes sure a European game is the one a card was made for, `wc3.js` reads `.wc3` files |
 
 ## Third-party code

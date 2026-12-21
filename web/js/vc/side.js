@@ -5,7 +5,6 @@
 
 import { SettingsManager } from '../../src/services/SettingsManager.js?v=108';
 import { ROOM } from '../../src/services/VcWire.js?v=108';
-import { meetAtLinkMenu } from './cable-club.js';
 import { GbLinkTradeConnection } from './gblink-connection.js';
 import { joinRoom } from './room.js';
 
@@ -224,7 +223,7 @@ export function createVcSide(host) {
     }
 
     // The trade code for one player: the 3DS through the board (vc, `link` a VcConnection), or a Game Boy through the GB-Link
-    // `game`: the 3DS's game once it is in the room (cable-club.js); `inRoom`: the Game Boy is too
+    // `game`: the 3DS's game once it is in the room (VcTrading.js); `inRoom`: the Game Boy is too
     function playerCode(m, link, ws, { gen, kind, lang, vc, log, game = null, inRoom = false }) {
         const battle = kind === 'battle';
         const options = {
@@ -352,8 +351,8 @@ export function createVcSide(host) {
 
     // The 3DS and the Game Boy on the GB-Link as two players in a room in this page, each with the trade code the Pokémon page
     // gives its player. The board joins the 3DS's room first: the room's game tells the generation both play, and in Gen 2 the
-    // room is the Trade Center or the Colosseum. In Gen 1 the first player to pick at the Cable Club menu decides (cable-club.js).
-    // With the GB-Link's passive mode (firmware 3.0 or newer) the Game Boy plays Player 1 in battles, as there.
+    // room is the Trade Center or the Colosseum. In Gen 1 the 3DS picks the room; the Game Boy enters the Trade Center for both
+    // trades and the stock-cartridge battle payload, while a Gen 1 battle leaves the 3DS in the Colosseum.
     async function startComputer() {
         if (busy() || runBlocker('computer')) return;
         const board = await readyBoard('computer');
@@ -392,15 +391,67 @@ export function createVcSide(host) {
                 await gbLink.start();
                 let kind;
                 let game = null;
+                let seed = null;
+                let session = room.session ?? null;
                 if (gen === 2) {
                     kind = roomKind(room.commId ?? 0);
                     if (!kind) throw new Error(`the 3DS's room (${(room.commId ?? 0).toString(16).padStart(8, '0')}) is not a Trade Center or a Colosseum this page knows`);
                     log(`the 3DS's room is a Gen 2 game's ${ROOMS[kind]}`);
                 } else {
-                    log('the 3DS\'s room is a Gen 1 game\'s: the first player to pick at the Cable Club menu decides where both go');
-                    const met = await cableClubMenu(m, run, connection, gbLink, { log, gbLog });
-                    if (!met) return;
-                    ({ kind, game } = met);
+                    // Gen 1 rooms do not say whether they trade or battle. The 3DS picks the room first; the
+                    // Game Boy always goes to the Trade Center, because that is where a stock cartridge accepts
+                    // the universal ACE payload. A Gen 1 battle then leaves the 3DS in the Colosseum and launches
+                    // the cartridge directly into battle from that Trade Center ACE.
+                    Object.assign(run, {
+                        headline: 'Pick the Cable Club room on the 3DS',
+                        hint: 'Choose Trade Center to trade, or Colosseum to battle with the Game Boy.',
+                    });
+                    Object.assign(run.gb, {
+                        headline: 'Talk to the Cable Club receptionist on the Game Boy',
+                        hint: 'Stay on the room menu: the page will choose Trade Center for the stock cartridge.',
+                    });
+                    host.render();
+                    const entered = await m.enterVcCableClub(connection, { stopped: () => Boolean(run.stopped), pick: () => null });
+                    if (!entered || run.stopped) return;
+                    const chosen = m.linkMenuChoice(entered.selection);
+                    if (chosen === 'cancel') {
+                        Object.assign(run, { headline: 'Cancelled at the Cable Club menu', hint: '', tone: '' });
+                        Object.assign(run.gb, { headline: 'The 3DS cancelled at the Cable Club menu', hint: '', tone: '' });
+                        log('the 3DS cancelled at the Cable Club menu');
+                        return;
+                    }
+                    kind = chosen === 'battle' ? 'battle' : 'link';
+                    game = entered.game;
+                    if (kind === 'battle') {
+                        if (!adapter.passive) {
+                            throw new Error('A Gen 1 battle with a stock cartridge needs GB-Link firmware 3.0 or newer for passive link mode.');
+                        }
+                        const found = await roomSeed(board, run);
+                        if (!found) return;
+                        if (!found.ok) {
+                            throw new Error('The ESP32 board cannot tell this page the 3DS session’s battle seed. Update its firmware to 2.3.5 or newer.');
+                        }
+                        ({ seed, session } = found);
+                    }
+                    log(`the 3DS picked the ${ROOMS[kind]}`);
+                    Object.assign(run, {
+                        headline: kind === 'battle' ? 'Picked the Colosseum' : 'Picked the Trade Center',
+                        hint: '',
+                    });
+                    Object.assign(run.gb, {
+                        headline: 'Talk to the Cable Club receptionist on the Game Boy',
+                        hint: 'The page will choose Trade Center so the cartridge can connect.',
+                    });
+                    host.render();
+                    const gbPick = await m.enterRbyCableClub(gbLink, {
+                        stopped: () => Boolean(run.stopped),
+                        pick: () => 0xD4,
+                        onPick: (selection) => gbLog(selection === 0xD4 ? 'the Game Boy picked the Trade Center' : 'the Game Boy cancelled at the Cable Club menu'),
+                    });
+                    if (gbPick === null || run.stopped) return;
+                    if (m.linkMenuChoice(gbPick) !== 'trade') {
+                        throw new Error('Select the Trade Center on the Game Boy so the stock cartridge can receive the payload.');
+                    }
                 }
                 run.kind = kind;
                 const [ws, gbWs] = joinRoom(m.WebSocketClient, gen, kind === 'battle');
@@ -409,13 +460,35 @@ export function createVcSide(host) {
                 const lang = gameLanguage(room, log);
                 const protocol = playerCode(m, connection, ws, { gen, kind, lang, vc: true, log, game });
                 const gbProtocol = playerCode(m, gbLink, gbWs, { gen, kind, lang: gbLanguage(lang), vc: false, log: gbLog, inRoom });
+                if (gen === 1 && kind === 'battle') {
+                    const { Gen1CartBattle } = await import('../../src/services/Gen1CartBattle.js?v=108');
+                    const cartBattle = new Gen1CartBattle({
+                        gbLink,
+                        seed,
+                        session,
+                        stopped: () => Boolean(run.stopped),
+                        log: gbLog,
+                        onStatus: (side, view) => {
+                            Object.assign(side === 'gb' ? run.gb : run, view);
+                            renderRun(run.what);
+                        },
+                    });
+                    cartBattle.attach(protocol, gbProtocol);
+                    run.cartBattle = cartBattle;
+                }
                 const players = [protocol, gbProtocol];
                 Object.assign(run, { players, sockets: [ws, gbWs] });
                 if (!inRoom) run.gb.headline = 'Go to the Cable Club on the Game Boy';
-                else Object.assign(run.gb, { headline: kind === 'battle' ? 'Sit at the battle table on the Game Boy' : 'Walk to the trade table on the Game Boy', hint: '' });
+                else Object.assign(run.gb, {
+                    headline: gen === 1 && kind === 'battle' ? 'Go to the trade table on the Game Boy'
+                        : kind === 'battle' ? 'Sit at the battle table on the Game Boy' : 'Walk to the trade table on the Game Boy',
+                    hint: '',
+                });
                 follow(run, protocol, run, '3DS');
                 follow(run, gbProtocol, run.gb, 'Game Boy');
-                log(`its ${GAMES[gen]} ${kind === 'battle' ? 'battles' : 'trades'} with the Game Boy on the GB-Link${adapter.passive ? '' : ' (its firmware has no passive mode: both games play Player 2 in battles)'}`);
+                log(gen === 1 && kind === 'battle'
+                    ? 'its Gen 1 battle uses the stock-cartridge RNG payload with the Game Boy on the GB-Link'
+                    : `its ${GAMES[gen]} ${kind === 'battle' ? 'battles' : 'trades'} with the Game Boy on the GB-Link${adapter.passive ? '' : ' (its firmware has no passive mode: both games play Player 2 in battles)'}`);
                 host.render();
                 // The first player to stop ends both; what the other says as it stops is not why
                 let settled = false;
@@ -442,6 +515,7 @@ export function createVcSide(host) {
             } finally {
                 run.wake?.();
                 endTurnWait(run);
+                await run.cartBattle?.stop();
                 await connection.stop();
                 await run.gbLink?.stop();
                 for (const player of run.players) player.stopVEC2Flood?.();
@@ -457,54 +531,20 @@ export function createVcSide(host) {
         })();
     }
 
-    // Gen 1: both consoles at the Cable Club menu, the first pick for both. { kind, game } once both are in the room, or null when
-    // the run ends there (stopped, cancelled, or the two went different ways).
-    async function cableClubMenu(m, run, connection, gbLink, { log, gbLog }) {
-        const hint = 'Pick the Trade Center or the Colosseum on either console: the other one follows.';
-        Object.assign(run, { headline: 'Talk to the Cable Club receptionist on the 3DS', hint });
-        Object.assign(run.gb, { headline: 'Talk to the Cable Club receptionist on the Game Boy', hint });
-        host.render();
-        const met = await meetAtLinkMenu(m, connection, gbLink, {
-            stopped: () => Boolean(run.stopped),
-            onPick: (who, choice) => {
-                (who === '3DS' ? log : gbLog)(choice === 'cancel' ? 'cancelled at the Cable Club menu' : `picked the ${ROOMS[choice]}`);
-                const views = who === '3DS' ? [run, run.gb] : [run.gb, run];
-                const other = who === '3DS' ? 'Game Boy' : '3DS';
-                if (choice === 'cancel') {
-                    Object.assign(views[0], { headline: 'Cancelled at the Cable Club menu', hint: '' });
-                    Object.assign(views[1], { headline: `The ${who} cancelled at the Cable Club menu`, hint: `The ${other} cancels too.` });
-                } else {
-                    Object.assign(views[0], { headline: `Picked the ${ROOMS[choice]}`, hint: '' });
-                    Object.assign(views[1], { headline: `The ${who} picked the ${ROOMS[choice]}`, hint: `The ${other} goes there too from its Cable Club menu.` });
-                }
-                renderRun(run.what);
-            },
-        });
-        if (!met) return null;
-        if (met.mixed) {
-            const { vc, gb } = met.mixed;
-            const place = (choice) => (choice === 'cancel' ? 'cancelled' : `went to the ${ROOMS[choice]}`);
-            log(`the 3DS ${place(vc)} and the Game Boy ${place(gb)}: both picked at the same moment`);
-            Object.assign(run, {
-                headline: `The 3DS ${place(vc)} and the Game Boy ${place(gb)}: restart the game on both consoles, then start again.`,
-                hint: '',
-                tone: 'bad',
-            });
-            return null;
-        }
-        if (met.choice === 'cancel') {
-            Object.assign(run, { headline: 'Cancelled at the Cable Club menu. Start again to link.', hint: '', tone: '' });
-            return null;
-        }
-        return { kind: met.choice === 'trade' ? 'link' : 'battle', game: met.game };
-    }
-
-    // The 3DS's room once the board has joined it, { gen, commId (null from firmware before 2.3.1) }, or null if the run ends first
+    // The 3DS's room once the board has joined it: { gen, commId (null from firmware before 2.3.1), session, seeds, seed },
+    // or null if the run ends first. The event that joins the room may precede the host's seed, so seed is re-read when needed.
     function joinedRoom(board, run) {
         return new Promise((resolve) => {
+            const snapshot = (state) => ({
+                gen: state.gen,
+                commId: state.commId,
+                session: state.session,
+                seeds: state.seeds,
+                seed: state.seed,
+            });
             const check = () => {
                 const state = board.state;
-                if (state?.room === ROOM.JOINED && (state.gen === 1 || state.gen === 2)) finish({ gen: state.gen, commId: state.commId });
+                if (state?.room === ROOM.JOINED && (state.gen === 1 || state.gen === 2)) finish(snapshot(state));
             };
             const finish = (room) => {
                 board.removeEventListener('state', check);
@@ -516,6 +556,32 @@ export function createVcSide(host) {
             board.addEventListener('state', check);
             board.addEventListener('disconnected', gone);
             run.wake = gone;
+            check();
+        });
+    }
+
+    // A Gen 1 3DS battle seed is a property of the wireless session. Firmware before 2.3.5 cannot report it.
+    function roomSeed(board, run) {
+        return new Promise((resolve) => {
+            const check = () => {
+                const state = board.state;
+                if (state?.room !== ROOM.JOINED) return;
+                if (state.seeds === false) return finish({ ok: false, oldFirmware: true });
+                if (state.seed !== null && state.seed !== undefined) {
+                    finish({ ok: true, seed: state.seed >>> 0, session: state.session });
+                }
+            };
+            const finish = (value) => {
+                board.removeEventListener('state', check);
+                board.removeEventListener('disconnected', gone);
+                run.wake = null;
+                resolve(value);
+            };
+            const gone = () => finish(null);
+            board.addEventListener('state', check);
+            board.addEventListener('disconnected', gone);
+            run.wake = gone;
+            check();
         });
     }
 

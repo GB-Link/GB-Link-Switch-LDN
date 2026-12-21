@@ -12,6 +12,7 @@ import { md5 } from '../js/md5.js';
 import { EspDevice, FAST_BAUD, sleep } from '../js/esp.js';
 import { GbLinkSerial } from '../js/gblink.js';
 import { Bridge } from '../js/bridge.js';
+import { testGen1CartBattle } from './gen1-cart-battle.mjs';
 
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 const unhex = (text) => Uint8Array.from(Buffer.from(text, 'hex'));
@@ -80,9 +81,9 @@ for (const vector of vectors) {
     const events = [];
     adapter.addEventListener('resetloop', (event) => events.push(event.detail.looping));
     const telemetry = (count) => { const frame = new Uint8Array(25); frame[0] = 0x1d; frame[14] = count; adapter.deliver(1, frame); };
-    for (const count of [250, 251, 253]) telemetry(count);
+    for (const count of [240, 250, 253]) telemetry(count);
     check(events.length === 0, 'a few resets are not a loop');
-    for (const count of [255, 1, 3, 5]) telemetry(count);          // wraps past 255
+    for (const count of [255, 1, 10, 20, 30]) telemetry(count);    // wraps past 255, then crosses the threshold
     check(events.join() === 'true', 'a stream of resets is, across the counter wrapping');
     adapter.resets = [{ at: Date.now(), count: 5 }];
     telemetry(5);
@@ -339,6 +340,8 @@ class BlankNativeBoard extends FakeBoard {
     check(error?.code === 'no-firmware', `a blank chip that takes its port away is still a board without firmware (${error?.code})`);
     await esp.close();
 }
+
+await testGen1CartBattle(check);
 
 console.log(failures ? `${failures} FAILED` : `all tests pass (${vectors.length} framing vectors)`);
 process.exit(failures ? 1 : 0);

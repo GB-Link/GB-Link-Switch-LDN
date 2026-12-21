@@ -285,8 +285,10 @@ and Crystal with:
 - **Game Boy:** a Game Boy or Game Boy Color. *Through this computer*: the Game Boy on a
   GB-Link, the GB-Link and the board both on USB, and the page in between; the 3DS's room
   tells the page whether Red, Blue and Yellow or Gold, Silver and Crystal link, and in Gold,
-  Silver and Crystal whether they trade or battle. In Red, Blue and Yellow the first player
-  to pick at the Cable Club menu decides for both. *Standalone*:
+  Silver and Crystal whether they trade or battle. In Red, Blue and Yellow through this
+  computer, the 3DS picks the Cable Club room first and the Game Boy enters the Trade Center;
+  for a battle the page then uses that Trade Center entry to load the synchronized battle path
+  and leaves the 3DS in the Colosseum. *Standalone*:
   through a GB-Link USB V2 or a link cable wired to the board, with no computer while you
   play; see *With a GB-Link USB V2* above.
 - **Play in this browser:** a game played in the page, from a ROM dumped from your own
@@ -308,13 +310,12 @@ is uploaded.
 
 For *Through this computer* and the other three tabs, press *Start*: the board restarts in
 its 3DS mode, which takes a few seconds. Then, on the 3DS, talk to the Cable Club
-receptionist and pick the Trade Center or the Colosseum; through this computer, do the
-same on the Game Boy, and pick each game's language on the page if they differ. In Red,
-Blue and Yellow both consoles show the Cable Club menu: the first player to pick the Trade
-Center, the Colosseum or Cancel decides, and the other console follows by itself. If both
-players pick different rooms at the same moment, the page says so: restart the game on
-both consoles and start again. Trades and
-battles that the page carries are buffered: when a game first shows a ghost trade, pick
+receptionist and pick the Trade Center or the Colosseum. Through this computer, in Red, Blue
+and Yellow the 3DS picks the room first: choose Trade Center for a trade or Colosseum for a
+battle. The Game Boy follows into the Trade Center; for a battle it sits at the trade table
+and presses A so the stock cartridge can receive the payload, and the 3DS sits at the battle
+table in the Colosseum when prompted. Pick each game's language on the page if they differ.
+Trades and battles that the page carries are buffered: when a game first shows a ghost trade, pick
 CANCEL; in a ghost battle, pick any action. CANCEL in the trade menu always takes you out
 of it. When the other player cancels, the page says so: pick CANCEL too, then sit at the
 table again to trade.
@@ -327,9 +328,12 @@ are exactly as fast can put the two games out of step.
 In Red, Blue and Yellow the 3DS does not use the game's own random numbers in a link
 battle: its Virtual Console supplies them. A game played in this page draws the same
 numbers as the 3DS (board firmware 2.3.5 or newer), so the battle is the same on both
-screens. A cartridge cannot do that: when a 3DS battles a Game Boy, or another 3DS through
-this page, misses, critical hits and damage can differ between the two screens. Gold, Silver
-and Crystal are not affected.
+screens. Through this computer, an English Red or Blue stock cartridge can also draw the same
+numbers: with GB-Link firmware 3.0 or newer for passive link mode, the page sends the
+universal ACE payload, installs the RNG overlay, and launches the cartridge into the
+Colosseum battle. English Yellow and localized cartridges are not supported by that payload,
+and a cartridge not launched through this page still differs wherever chance decides. Gold,
+Silver and Crystal are not affected.
 
 ## Repository layout
 
