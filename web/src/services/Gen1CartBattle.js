@@ -5,10 +5,10 @@
  * session). A stock cartridge normally uses the ten numbers exchanged at the
  * Cable Club, which cannot reproduce that generator. This module bootstraps
  * the stock cartridge with Poke Transporter GB's universal ACE payload, loads
- * a resident RAM loader, installs a relocated battle overlay, and starts the
- * battle against the party read from the 3DS. The overlay replaces every
- * BattleRandom path with the VC generator and saves the ten-byte RNG metadata
- * for rematches in the same session.
+ * a resident RAM loader, installs a banked battle overlay in unused SRAM tails,
+ * and starts the battle against the party read from the 3DS. The overlay
+ * replaces every BattleRandom path with the VC generator and saves the
+ * ten-byte RNG metadata for rematches in the same session.
  *
  * Supported cartridges: the stock Gen 1 releases and revisions catalogued in
  * Gen1BattlePayload.js. The cartridge's own ROM checksum is checked during ACE
@@ -265,7 +265,7 @@ export class Gen1CartBattle {
         this.round = null;
         this.vcRound = null;
         this.gbRound = null;
-        this.hofRiskRound = null;
+        this.pendingSetupRound = null;
         this.closed = false;
         this.abortingUntil = 0;
         this.payload = null;
@@ -313,10 +313,10 @@ export class Gen1CartBattle {
         if (!round || round[`${side}Done`]) return;
         round[`${side}Done`] = true;
         if (!(round.vcDone && round.gbDone)) return;
-        // The overlay's exit routine restored the Hall of Fame before the game
-        // returned to the room, so only a round that never reached battle is
-        // eligible for the emergency restore below.
-        if (this.hofRiskRound === round) this.hofRiskRound = null;
+        // The overlay's exit routine returns the cartridge to the room and
+        // clears the interrupted-battle marker, so only a round that never
+        // reached battle is eligible for rollback below.
+        if (this.pendingSetupRound === round) this.pendingSetupRound = null;
         round.resolveNext(this._makeRound(round.number + 1));
     }
 
@@ -522,10 +522,11 @@ export class Gen1CartBattle {
         await this._writeMemory(payload.runtimeTagAddress, runtimeTag(this.seed));
 
         // setup.asm restores the clean WRAM image written by the receptionist,
-        // backs up the Hall of Fame into unused SRAM tails, and returns to the loader.
+        // records the interrupted-battle marker in the unused SRAM tail, and
+        // returns to the loader without changing the save or Hall of Fame.
         await this._writeMemory(payload.setupAddress, payload.setup.slice(1));
         await this._exec(payload.setupAddress);
-        this.hofRiskRound = round;
+        this.pendingSetupRound = round;
 
         await this._selectSram(0, payload);
         const trainerName = await this._readMemory(payload.enemyPartyAddress, payload.trainerNameLength);
@@ -562,8 +563,15 @@ export class Gen1CartBattle {
         this._status('vc', 'Starting the battle…', 'The stock cartridge is loading the synchronized battle code.', 'active');
         this._status('gb', 'Starting the battle…', '', 'active');
         try {
-            await this._selectSram(0, payload);
-            await this._writeMemory(payload.overlayAddress, payload.overlay);
+            // The overlay is split across the unused tails of all four SRAM
+            // banks. The Hall of Fame, main save and PC boxes are never mapped
+            // by these writes.
+            for (const part of payload.overlayBanks) {
+                await this._selectSram(part.bank, payload);
+                const bytes = payload.overlay.subarray(part.offset, part.offset + part.length);
+                await this._writeMemory(part.address, bytes);
+            }
+            await this._selectSram(payload.rngStateBank, payload);
             await this._writeMemory(payload.rngStateAddress, round.rngMetadata);
             await this._writeMemory(payload.exitRuntimeAddress, payload.exit.slice(1));
             await this._writeMemory(
@@ -571,21 +579,22 @@ export class Gen1CartBattle {
                 wirePartyForCartridge(threeDsRaw, payload),
             );
             await this._writeMemory(payload.launchAddress, payload.launch.slice(1));
+            await this._selectSram(payload.overlayEntryBank, payload);
             await this._exec(payload.launchAddress);
         } catch (error) {
-            // Leave restoration to stop()/abort; the loader is still resident.
+            // Leave cleanup to stop(); the loader is still resident.
             throw error;
         }
         round.launched = true;
-        if (this.hofRiskRound === round) this.hofRiskRound = null;
+        if (this.pendingSetupRound === round) this.pendingSetupRound = null;
         this._status('vc', 'In battle', 'Choose moves on the 3DS; the Game Boy chooses on its own screen.', 'good');
         this._status('gb', 'In battle', 'Choose moves on the Game Boy.', 'good');
     }
 
     /**
-     * Best-effort recovery if a setup-installed cartridge is stopped before the
-     * battle launcher runs. The exit routine restores the Hall of Fame from the
-     * three SRAM backups and returns cleanly to the Trade Center.
+     * Best-effort cleanup if a setup-installed cartridge is stopped before the
+     * battle launcher runs. The exit routine returns cleanly to the Trade
+     * Center without writing to the main save, PC boxes or Hall of Fame.
      */
     async _abortBeforeBattle(round) {
         const deadline = Date.now() + ABORT_WAIT_MS;
@@ -596,26 +605,26 @@ export class Gen1CartBattle {
         try {
             await this._selectSram(0, payload);
             // The exit routine copies its metadata from the per-variant WRAM
-            // scratch slot filled by the overlay entry.
+            // scratch slot filled by the overlay entry or this rollback path.
             await this._writeMemory(payload.runtimeStateScratchAddress, meta);
             await this._writeMemory(payload.exitRuntimeAddress, payload.exit.slice(1));
             await this._exec(payload.exitRuntimeAddress);
-            this.log('restored the cartridge Hall of Fame after an interrupted setup');
+            this.log('cleaned up the cartridge battle state after an interrupted setup');
         } finally {
             this.abortingUntil = 0;
-            this.hofRiskRound = null;
+            this.pendingSetupRound = null;
         }
     }
 
-    /** Called when the run ends. Never interrupts a battle already launched; its own exit restores the save. */
+    /** Called when the run ends. Never interrupts a battle already launched; its exit routine returns to the room. */
     async stop() {
         this.closed = true;
-        const round = this.hofRiskRound;
+        const round = this.pendingSetupRound;
         if (!round || round.launched || !this.passive) return;
         try {
             await this._abortBeforeBattle(round);
         } catch (error) {
-            this.log(`could not restore the cartridge automatically: ${error.message}`);
+            this.log(`could not clean up the cartridge automatically: ${error.message}`);
         }
     }
 }

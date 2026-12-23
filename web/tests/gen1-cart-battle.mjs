@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 const FD = 0xFD;
 const NO_INPUT = 0xFE;
 const RED_SEED = 0x12345678;
-const EXPECTED_OVERLAY_SHA256 = 'ac1ffda1ffe3605f91539828200cba1b31ca7fc84a2d640697f83c8553a94a21';
+const EXPECTED_OVERLAY_SHA256 = '46567d1df33b4b258736fb6e9b15d84cbdcbf9829a39f6dd6e745cd050c5bdb6';
 
 const concat = (...parts) => {
     let length = 0;
@@ -48,11 +48,13 @@ class FakeCartridgeLink {
         this.execs = [];
         this.rngWrites = [];
         this.exitWrites = [];
+        this.overlayWrites = [];
         this.serialPartyWrites = [];
         this.runtimeTags = [];
         this.commands = [];
         this.setupExecuted = false;
         this.launches = 0;
+        this.execBank = null;
     }
 
     async setIdleByte() {}
@@ -108,6 +110,12 @@ class FakeCartridgeLink {
             if (bytes.length !== length + 13 || bytes[6] !== FD) throw new Error('bad write command');
             const payload = bytes.slice(7, 7 + length);
             this._write(address, payload);
+            const overlayPart = this.payload.overlayBanks?.find((part) => (
+                part.bank === this.bank && part.address === address && part.length === length
+            ));
+            if (overlayPart) {
+                this.overlayWrites.push({ bank: this.bank, address, data: Uint8Array.from(payload) });
+            }
             if (address === this.payload.rngStateAddress) this.rngWrites.push(Uint8Array.from(payload));
             if (address === this.payload.exitRuntimeAddress) this.exitWrites.push(Uint8Array.from(payload));
             if (address === this.payload.serialEnemyPartyAddress) this.serialPartyWrites.push(Uint8Array.from(payload));
@@ -126,6 +134,7 @@ class FakeCartridgeLink {
         if (command === 3) {
             const address = bytes[2] | (bytes[3] << 8);
             this.execs.push(address);
+            this.execBank = this.bank;
             if (address === this.payload.setupAddress) {
                 if (this.setupExecuted) {
                     this.launches++;
@@ -195,23 +204,53 @@ export async function testGen1CartBattle(check) {
 
     // ---- generated payload and fixed interface
 
-    check(P.overlayAddress === 0xA598 && P.overlayEntry === 0xBED2 && P.rngStateAddress === 0xBDB6,
-        'payload uses the relocated overlay and RNG-state addresses');
-    check(P.rngStateAddress + 5 === P.rngIndexAddress
-        && P.rngStateAddress + P.rngStateLength <= P.overlayEntry
-        && P.overlayEntry >= P.overlayAddress && P.overlayEntry < P.overlayAddress + OVERLAY.length,
-        'RNG state and overlay entry stay inside their fixed regions');
+    const redBank0 = P.overlayBanks.find((part) => part.bank === 0);
+    const redBank3 = P.overlayBanks.find((part) => part.bank === 3);
+    let mappedOffset = 0;
+    const continuousBanks = P.overlayBanks.every((part, index) => {
+        const ok = part.bank === index && part.offset === mappedOffset
+            && part.address >= 0xA000 && part.address + part.length <= 0xC000;
+        mappedOffset += part.length;
+        return ok;
+    });
+    check(P.overlayEntryBank === 0 && P.overlayAddress === redBank0.address
+        && redBank0.offset === 0
+        && continuousBanks && mappedOffset === OVERLAY.length,
+    'payload maps each overlay bank contiguously inside the unused SRAM tails');
+    check(P.hallOfFameAddress === 0xA598 && P.hallOfFameLength === 0x12C0
+        && redBank0.address >= P.hallOfFameAddress + P.hallOfFameLength,
+    'overlay bank 0 starts after the untouched Hall of Fame');
+    check(P.rngStateBank === 0 && P.rngStateAddress + 5 === P.rngIndexAddress
+        && P.rngStateAddress >= redBank0.address
+        && P.rngStateAddress + P.rngStateLength <= redBank0.address + redBank0.length
+        && P.overlayEntry >= redBank0.address && P.overlayEntry < redBank0.address + redBank0.length,
+    'RNG state and overlay entry stay inside SRAM bank 0');
     check(P.runtimeTagAddress === 0xCB10 && P.partyBackupSaveBank === 3
-        && P.partyBackupSaveAddress === 0xBE1A,
-    'runtime tag and healed-party backup constants match setup.asm and exit.asm');
-    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 382 && LAUNCH.length === 85 && EXIT.length === 143 && OVERLAY.length === 6507,
+        && P.rngMetadataSaveBank === 3
+        && P.rngMetadataSaveAddress + P.rngStateLength <= P.partyBackupSaveAddress
+        && P.partyBackupSaveAddress + P.partyBackupLength === 0xC000
+        && P.battleBackupMarkerAddress === 0xBFFE
+        && (!redBank3 || redBank3.address + redBank3.length <= P.rngMetadataSaveAddress),
+    'bank 3 keeps overlay code, metadata, party backup and marker in separate regions');
+    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 210 && LAUNCH.length === 490 && EXIT.length === 80 && OVERLAY.length === 6541,
         'generated payload sizes match the manifest');
     check(createHash('sha256').update(OVERLAY).digest('hex') === EXPECTED_OVERLAY_SHA256,
         'generated overlay has the verified SHA-256');
-    check(LAUNCH.at(-3) === 0xC3 && (LAUNCH.at(-2) | (LAUNCH.at(-1) << 8)) === P.overlayEntry,
-        'battle launcher jumps to the generated overlay entry');
+    const launchCodeLength = LAUNCH.length - P.wramBundleSize;
+    const launchCode = LAUNCH.subarray(0, launchCodeLength);
+    let overlayJump = -1;
+    for (let at = 0; at + 2 < launchCode.length; at++) {
+        if (launchCode[at] === 0xC3
+            && (launchCode[at + 1] | (launchCode[at + 2] << 8)) === P.overlayEntry) {
+            overlayJump = at;
+            break;
+        }
+    }
+    check(launchCodeLength > 0 && P.wramBundleSize > 0 && launchCodeLength + P.wramBundleSize === LAUNCH.length
+        && overlayJump >= 0,
+    'battle launcher jumps to the generated bank-0 overlay entry before its WRAM bundle');
     const rngIndexBytes = `${(P.rngIndexAddress & 0xFF).toString(16).padStart(2, '0')} ${(P.rngIndexAddress >> 8).toString(16).padStart(2, '0')}`;
-    check(hex(LAUNCH).includes(`ea ${rngIndexBytes}`), 'battle launcher resets the per-battle RNG list index');
+    check(hex(launchCode).includes(`ea ${rngIndexBytes}`), 'battle launcher resets the per-battle RNG list index');
 
     // ---- ACE and ROM identification
 
@@ -438,18 +477,44 @@ export async function testGen1CartBattle(check) {
     // ---- every supported language and revision uses its own addresses and layout
 
     for (const variant of Object.values(catalogue)) {
-        const launchHex = hex(variant.launch);
+        const launchCodeLength = variant.launch.length - variant.wramBundleSize;
+        const launchCode = variant.launch.subarray(0, launchCodeLength);
+        const launchHex = hex(launchCode);
         const rngIndexBytes = `${(variant.rngIndexAddress & 0xFF).toString(16).padStart(2, '0')} `
             + `${(variant.rngIndexAddress >> 8).toString(16).padStart(2, '0')}`;
+        const bank0 = variant.overlayBanks.find((part) => part.bank === 0);
+        const bank3 = variant.overlayBanks.find((part) => part.bank === 3);
+        let offset = 0;
+        const bankMapOk = variant.overlayBanks.every((part, index) => {
+            const ok = part.bank === index && part.offset === offset
+                && part.address >= 0xA000 && part.address + part.length <= 0xC000;
+            offset += part.length;
+            return ok;
+        });
         check(variant.loader.length === 256 && variant.overlay.length === variant.overlayLength
+            && bankMapOk && offset === variant.overlay.length
+            && variant.overlayEntryBank === 0
+            && bank0 && variant.overlayAddress === bank0.address
+            && bank0.address >= variant.hallOfFameAddress + variant.hallOfFameLength
+            && variant.rngStateBank === 0
             && variant.rngStateAddress + 5 === variant.rngIndexAddress
-            && variant.rngStateAddress + variant.rngStateLength <= variant.overlayEntry
-            && variant.rngIndexAddress < variant.overlayEntry
-            && variant.overlayEntry < variant.overlayAddress + variant.overlay.length,
+            && variant.rngStateAddress >= bank0.address
+            && variant.rngStateAddress + variant.rngStateLength <= bank0.address + bank0.length
+            && variant.overlayEntry >= bank0.address
+            && variant.overlayEntry < bank0.address + bank0.length
+            && (!bank3 || bank3.address + bank3.length <= variant.rngMetadataSaveAddress),
         `${variant.id}: payload sizes and runtime addresses match the manifest`);
-        check(variant.launch.at(-3) === 0xC3
-            && (variant.launch.at(-2) | (variant.launch.at(-1) << 8)) === variant.overlayEntry
-            && launchHex.includes(`ea ${rngIndexBytes}`),
+        let launchJump = -1;
+        for (let at = 0; at + 2 < launchCode.length; at++) {
+            if (launchCode[at] === 0xC3
+                && (launchCode[at + 1] | (launchCode[at + 2] << 8)) === variant.overlayEntry) {
+                launchJump = at;
+                break;
+            }
+        }
+        check(launchCodeLength > 0 && variant.wramBundleSize > 0
+            && launchCodeLength + variant.wramBundleSize === variant.launch.length
+            && launchJump >= 0 && launchHex.includes(`ea ${rngIndexBytes}`),
         `${variant.id}: launcher targets its overlay and resets its RNG index`);
         check(variant.serialPartyWriteLength === 11 + variant.partyDataLength
             && variant.partyDataLength === (variant.saveLayout === 'jp' ? 344 : 404),
@@ -467,14 +532,28 @@ export async function testGen1CartBattle(check) {
         await variantVcSit;
         check(await variantVc.bufferedBattle(), `${variant.id}: 3DS buffered party is accepted`);
         await variantGbSit;
+        const overlayPartsWritten = variant.overlayBanks.every((part) => {
+            const written = variantLink.overlayWrites.find((item) => (
+                item.bank === part.bank && item.address === part.address
+                && item.data.length === part.length
+            ));
+            return written && written.data.every((byte, index) => byte === variant.overlay[part.offset + index]);
+        });
+        const saveRegionsUntouched = variant.overlayBanks.every((part) => (
+            variantLink.sram[part.bank].subarray(0, part.address - 0xA000).every((byte) => byte === 0)
+        ));
+        const bank3TailUntouched = !bank3 || variantLink.sram[3]
+            .subarray(variant.rngMetadataSaveAddress - 0xA000).every((byte) => byte === 0);
         check(variantBot.vcRound?.launched
+            && overlayPartsWritten && saveRegionsUntouched && bank3TailUntouched
+            && variantLink.execBank === variant.overlayEntryBank
             && variantLink.serialPartyWrites.at(-1)?.join() === bridge.wirePartyForCartridge(threeDs, variant).join()
             && variantLink.exitWrites.at(-1)?.join() === variant.exit.slice(1).join()
             && variantLink.rngWrites.at(-1)?.join() === initial.join(),
-        `${variant.id}: launch writes the target party, RNG state, and launcher`);
+        `${variant.id}: launch writes each overlay bank, selects bank 0, and sends the target party and RNG state`);
     }
 
-    // ---- interrupted setup restores the Hall of Fame and returns to the Trade Center
+    // ---- interrupted setup returns to the Trade Center without touching the save
 
     for (const variant of Object.values(catalogue)) {
         const abortLink = new FakeCartridgeLink({ loader: variant.loader, payload: variant });
@@ -496,7 +575,8 @@ export async function testGen1CartBattle(check) {
         await abortBot.stop();
         const stopError = await abortedSit;
         check(stopError?.isStop === true && abortBot.closed
-            && abortLink.execs.at(-1) === variant.exitRuntimeAddress,
+            && abortLink.execs.at(-1) === variant.exitRuntimeAddress
+            && abortLink.sram.every((bank) => bank.every((byte) => byte === 0)),
         `${variant.id}: stopping before launch ends the sit and executes rollback`);
         const exitImage = abortLink.wram.slice(
             variant.exitRuntimeAddress - 0xC000,
