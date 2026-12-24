@@ -44,6 +44,7 @@ class FakeCartridgeLink {
         this.wram = new Uint8Array(0x2000);
         this.afterBattleRng = afterBattleRng;
         this.aceSent = false;
+        this.colosseumBlocks = [];
         this.loaderInstalled = false;
         this.execs = [];
         this.rngWrites = [];
@@ -51,6 +52,7 @@ class FakeCartridgeLink {
         this.overlayWrites = [];
         this.serialPartyWrites = [];
         this.runtimeTags = [];
+        this.setupMaps = [];
         this.commands = [];
         this.setupExecuted = false;
         this.launches = 0;
@@ -66,6 +68,9 @@ class FakeCartridgeLink {
     }
 
     _read(address, length) {
+        if (address === 0x014E) {
+            return Uint8Array.of((this.checksum >> 8) & 0xFF, this.checksum & 0xFF).slice(0, length);
+        }
         if (address >= 0xC000) return this.wram.slice(address - 0xC000, address - 0xC000 + length);
         if (address >= 0xA000 && address < 0xC000) {
             const at = address - 0xA000;
@@ -87,6 +92,11 @@ class FakeCartridgeLink {
         const replies = new Uint8Array(bytes.length);
         const command = bytes[0] === FD ? bytes[1] : -1;
 
+        if (bytes[0] === FD && (bytes.length === 644 || bytes.length === 579)) {
+            this.colosseumBlocks.push(Uint8Array.from(bytes));
+            replies.fill(0x00);
+            return replies;
+        }
         if (bytes.length === 660) {
             this.aceSent = true;
             const hi = (this.checksum >> 8) & 0xFF;
@@ -120,6 +130,7 @@ class FakeCartridgeLink {
             if (address === this.payload.exitRuntimeAddress) this.exitWrites.push(Uint8Array.from(payload));
             if (address === this.payload.serialEnemyPartyAddress) this.serialPartyWrites.push(Uint8Array.from(payload));
             if (address === this.payload.runtimeTagAddress) this.runtimeTags.push(Uint8Array.from(payload));
+            if (address === this.payload.setupMapAddress) this.setupMaps.push(Uint8Array.from(payload));
             const statusAt = length + 7;
             const sum = payload.reduce((total, byte) => (total + byte) & 0xFFFF, 0);
             replies.set([0, sum & 0xFF, sum >> 8, 0], statusAt + 2);
@@ -154,8 +165,9 @@ class FakeCartridgeLink {
 }
 
 class FakeProtocol {
-    constructor(party = null, encodeParty = null) {
+    constructor(party = null, encodeParty = null, language = 2) {
         this.SPECIAL_SECTIONS_LEN = [10, 418, 197];
+        this.language = language;
         this.stopTrade = false;
         this.sitCalls = [];
         this.bufferedCalls = 0;
@@ -187,9 +199,17 @@ export async function testGen1CartBattle(check) {
     const { GbLinkPassive } = await import('../src/services/GbLinkPassive.js');
     const { RBYUtils } = await import('../src/services/RBYUtils.js');
     const { linkMenuChoice } = await import('../src/services/RBYCableClub.js');
+    const { meetAtLinkMenu } = await import('../js/vc/cable-club.js');
+    const { loadTrade } = await import('../js/vc/side.js');
     const catalogue = payload.GEN1_BATTLE_PAYLOADS;
-    const { UNIVERSAL } = payload;
+    const { UNIVERSAL, GEN1_UNIVERSAL_LOADER, GEN1_COLOSSEUM_PROFILES } = payload;
     const P = Object.values(catalogue).find((variant) => variant.id === 'red_en');
+    const tradeModules = await loadTrade();
+    check(tradeModules.meetAtLinkMenu === meetAtLinkMenu
+        && typeof tradeModules.enterRbyCableClub === 'function'
+        && typeof tradeModules.enterVcCableClub === 'function'
+        && typeof tradeModules.linkMenuChoice === 'function',
+    'the page-side loader resolves the Gen 1 room-menu coordinator and Cable Club helpers');
     const writeVariantCartridge = (link, variant, raw) => {
         const serialized = bridge.wirePartyForCartridge(raw, variant);
         link._write(variant.enemyPartyAddress, serialized.subarray(0, variant.trainerNameLength));
@@ -197,10 +217,55 @@ export async function testGen1CartBattle(check) {
         return serialized;
     };
     check(P && Object.keys(catalogue).length === 24, 'generated catalogue contains all 24 Gen 1 variants');
-    const { loader: LOADER, setup: SETUP, launch: LAUNCH, exit: EXIT, overlay: OVERLAY } = P;
+    const { loader: LOADER, setup: SETUP, launch: LAUNCH, exit: EXIT, overlay: OVERLAY, colosseum: COLOSSEUM } = P;
+    const LANGUAGE_CODE = { ja: 1, en: 2, fr: 3, it: 4, de: 5, es: 7 };
 
     check(linkMenuChoice(0xD4) === 'trade' && linkMenuChoice(0xD5) === 'battle' && linkMenuChoice(0xD8) === 'cancel',
         'Gen 1 room selection still distinguishes Trade Center, Colosseum and cancel');
+
+    const menuRace = async ({ vcPick = null, gbPick = null, stop = false }) => {
+        const m = {
+            linkMenuChoice,
+            async enterVcCableClub(_board, { pick, stopped }) {
+                await tick();
+                if (vcPick !== null) return { selection: vcPick, game: 'vc-game' };
+                while (!stopped()) {
+                    const followed = pick();
+                    if (followed !== null) return { selection: followed, game: 'vc-game' };
+                    await tick();
+                }
+                return null;
+            },
+            async enterRbyCableClub(_link, { pick, onPick, stopped }) {
+                await tick();
+                if (gbPick !== null) {
+                    onPick?.(gbPick);
+                    return gbPick;
+                }
+                while (!stopped()) {
+                    const followed = pick();
+                    if (followed !== null) return followed;
+                    await tick();
+                }
+                return null;
+            },
+        };
+        if (stop) m.stopped = true;
+        return meetAtLinkMenu(m, {}, {}, { stopped: () => Boolean(m.stopped), onPick: () => {} });
+    };
+    const vcFirst = await menuRace({ vcPick: 0xD5 });
+    check(vcFirst?.choice === 'battle' && vcFirst.game === 'vc-game',
+        'the 3DS can choose the Colosseum first and the Game Boy follows');
+    const gbFirst = await menuRace({ gbPick: 0xD4 });
+    check(gbFirst?.choice === 'trade' && gbFirst.game === 'vc-game',
+        'the Game Boy can choose the Trade Center first and the 3DS follows');
+    const mixed = await menuRace({ vcPick: 0xD4, gbPick: 0xD5 });
+    check(mixed?.mixed?.vc === 'trade' && mixed.mixed.gb === 'battle',
+        'a mixed room selection is reported without entering either protocol');
+    const cancelledMenu = await menuRace({ vcPick: 0xD8 });
+    check(cancelledMenu?.choice === 'cancel', 'a cancel from either room menu stops the other console too');
+    const stoppedMenu = await menuRace({ stop: true });
+    check(stoppedMenu === null, 'stopping while the room menus wait ends the link promptly');
 
     // ---- generated payload and fixed interface
 
@@ -232,8 +297,18 @@ export async function testGen1CartBattle(check) {
         && P.battleBackupMarkerAddress === 0xBFFE
         && (!redBank3 || redBank3.address + redBank3.length <= P.rngMetadataSaveAddress),
     'bank 3 keeps overlay code, metadata, party backup and marker in separate regions');
-    check(UNIVERSAL.length === 636 && LOADER.length === 256 && SETUP.length === 210 && LAUNCH.length === 490 && EXIT.length === 80 && OVERLAY.length === 6541,
+    check(UNIVERSAL.length === 636 && LOADER.length === 256 && GEN1_UNIVERSAL_LOADER.length === 256
+        && GEN1_UNIVERSAL_LOADER.every((byte, i) => byte === LOADER[i])
+        && SETUP.length === 242 && LAUNCH.length === 493 && EXIT.length === 85 && OVERLAY.length === 6541
+        && COLOSSEUM.length === 39,
         'generated payload sizes match the manifest');
+    check(P.pleaseWaitText.length === 13 && P.pleaseWaitText.at(-1) === 0x50
+        && P.pleaseWaitScreenAddress - P.pleaseWaitTileMapAddress === 204,
+    'the cartridge waiting screen carries its localized stock message');
+    check(P.colosseumStageAddress === 0xD8BE && P.colosseumTargetAddress === 0xD94E
+        && P.colosseumStageOffset === 45 && P.colosseumTargetOffset === 189
+        && COLOSSEUM[0] === 0,
+    'English Red carries the Colosseum trigger target and stage addresses');
     check(createHash('sha256').update(OVERLAY).digest('hex') === EXPECTED_OVERLAY_SHA256,
         'generated overlay has the verified SHA-256');
     const launchCodeLength = LAUNCH.length - P.wramBundleSize;
@@ -262,6 +337,61 @@ export async function testGen1CartBattle(check) {
         && ace.slice(12 + UNIVERSAL.length + 4, 12 + UNIVERSAL.length + 8).every((b) => b === FD)
         && ace.slice(-4).join() === '1,1,1,0',
     'ACE prefix carries the exact universal payload, checksum request and ROM-specific handoff');
+
+    // ---- Colosseum language profiles and trigger party streams
+
+    for (const [language, profile] of Object.entries(GEN1_COLOSSEUM_PROFILES)) {
+        const block = bridge.buildColosseumBlock(profile);
+        const partyAt = 18 + 7;
+        const patchAt = partyAt + profile.cartridgeLength;
+        check(block.length === 226 + profile.cartridgeLength
+            && block.subarray(0, 8).every((byte) => byte === FD)
+            && block[18] === FD && block.subarray(19, 25).every((byte) => byte === FD)
+            && block[patchAt] === FD && block.subarray(patchAt + 1, patchAt + 4).every((byte) => byte === FD)
+            && block.subarray(patchAt + 4).length === P.patchLength,
+        `${language}: Colosseum block frames random, party and patch sections`);
+
+        const patchedParty = Uint8Array.from(block.subarray(partyAt, patchAt));
+        const expectedWire = Uint8Array.from(profile.party);
+        const expectedPatches = new Uint8Array(P.patchLength);
+        RBYUtils.createPatchesData(expectedWire, expectedPatches, false);
+        const expectedParty = bridge.colosseumPartyForCartridge(expectedWire, profile);
+        const packedOriginal = bridge.colosseumPartyForCartridge(profile.party, profile);
+        const packedStage = profile.stageOffset - (11 - profile.trainerNameLength);
+        check(patchedParty.length === profile.cartridgeLength
+            && patchedParty.every((byte, index) => byte === expectedParty[index])
+            && block.subarray(patchAt + 4).every((byte, index) => byte === expectedPatches[index])
+            && block.subarray(partyAt, patchAt).some((byte) => byte === 0xFF),
+        `${language}: Colosseum party patches and cartridge packing round-trip`);
+        check(packedOriginal.length === profile.cartridgeLength
+            && packedOriginal.subarray(packedStage, packedStage + profile.stage.length)
+                .every((byte, i) => byte === profile.stage[i])
+            && profile.party.length === profile.rawLength
+            && profile.party.subarray(profile.stageOffset, profile.stageOffset + profile.stage.length)
+                .every((byte, i) => byte === profile.stage[i]),
+        `${language}: Colosseum profile carries its generated stage at the normalized offset`);
+        if (profile.trigger.length <= profile.monsterNameLength) {
+            check(expectedParty.some((_, at) => profile.trigger.every((byte, i) => expectedParty[at + i] === byte)),
+                `${language}: packed trigger party contains its complete nickname trigger`);
+        }
+    }
+
+    for (const variant of Object.values(catalogue)) {
+        const profile = GEN1_COLOSSEUM_PROFILES[variant.language];
+        const trampoline = Uint8Array.of(0x31, 0xFF, 0xDF, 0x21,
+            variant.colosseumStageAddress & 0xFF, variant.colosseumStageAddress >> 8, 0xE9);
+        const normalized = profile.party;
+        const direct = normalized.subarray(variant.colosseumTargetOffset,
+            variant.colosseumTargetOffset + trampoline.length).every((byte, i) => byte === trampoline[i]);
+        const shifted = normalized[variant.colosseumTargetOffset] === 0x18
+            && normalized[variant.colosseumTargetOffset + 1] === 0x31
+            && normalized.subarray(variant.colosseumTargetOffset + 51,
+                variant.colosseumTargetOffset + 51 + trampoline.length)
+                .every((byte, i) => byte === trampoline[i]);
+        check((direct || shifted) && variant.colosseumStageAddress
+            === variant.enemyPartyCountAddress + variant.colosseumStageOffset - 11,
+        `${variant.id}: Colosseum trigger target reaches its generated stage`);
+    }
 
     for (const [key, variant] of Object.entries(catalogue)) {
         const checksum = Number(key);
@@ -433,9 +563,13 @@ export async function testGen1CartBattle(check) {
     const gbSit = gb.sitToTable();
     await vcSit;
     check(vc.sitCalls.length === 1, 'the 3DS waits at the Colosseum table until the cartridge is prepared');
-    check(fakeLink.aceSent && fakeLink.loaderInstalled, 'the Game Boy receives ACE and the resident loader');
+    check(fakeLink.colosseumBlocks.length === 1 && fakeLink.colosseumBlocks[0].length === 644
+        && fakeLink.loaderInstalled,
+    'the Colosseum cartridge receives the language trigger blocks and resident loader');
     check(fakeLink.runtimeTags.at(-1)?.join() === bridge.runtimeTag(RED_SEED).join(),
         'setup receives the current room tag before restoring the party');
+    check(fakeLink.setupMaps.at(-1)?.join() === '240',
+        'setup receives the Colosseum map before launching the battle');
     check(gb.p1Random?.length === 10, 'the Game Boy sends the room RNG list as Player 1');
     check(await vc.bufferedBattle(), 'the 3DS completes its first buffered transfer');
     await gbSit;
@@ -473,6 +607,27 @@ export async function testGen1CartBattle(check) {
         && patchEcho.join() === bot.gbRound.gbcPatches.join(),
     'the Game Boy protocol receives normalized cartridge bytes without a second serial block pass');
     check(gb.fedSections[1].join() === threeDs.join(), 'the Game Boy protocol queues the 3DS party for BFL verification');
+
+    // ---- retained Trade Center entry mode restores the Trade Center map
+
+    {
+        const tradeLink = new FakeCartridgeLink({ loader: LOADER, payload: P });
+        writeVariantCartridge(tradeLink, P, cartridge);
+        const tradeBot = new bridge.Gen1CartBattle({
+            gbLink: { passiveLink: tradeLink }, seed: RED_SEED, entry: 'trade',
+        });
+        const tradeVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
+        const tradeGb = new FakeProtocol();
+        tradeBot.attach(tradeVc, tradeGb);
+        const tradeVcSit = tradeVc.sitToTable();
+        const tradeGbSit = tradeGb.sitToTable();
+        await tradeVcSit;
+        await tradeVc.bufferedBattle();
+        await tradeGbSit;
+        check(tradeLink.aceSent && tradeBot.vcRound?.launched
+            && tradeLink.setupMaps.at(-1)?.join() === '239',
+        'the retained Trade Center entry mode returns setup to map $EF');
+    }
 
     // ---- every supported language and revision uses its own addresses and layout
 
@@ -523,9 +678,11 @@ export async function testGen1CartBattle(check) {
         const variantCartridge = sampleParty(2, 0x31);
         const variantLink = new FakeCartridgeLink({ loader: variant.loader, payload: variant });
         writeVariantCartridge(variantLink, variant, variantCartridge);
-        const variantBot = new bridge.Gen1CartBattle({ gbLink: { passiveLink: variantLink }, seed: RED_SEED });
-        const variantVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
-        const variantGb = new FakeProtocol();
+        const variantBot = new bridge.Gen1CartBattle({
+            gbLink: { passiveLink: variantLink }, seed: RED_SEED, entry: 'colosseum',
+        });
+        const variantVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty, LANGUAGE_CODE[variant.language]);
+        const variantGb = new FakeProtocol(null, null, LANGUAGE_CODE[variant.language]);
         variantBot.attach(variantVc, variantGb);
         const variantVcSit = variantVc.sitToTable();
         const variantGbSit = variantGb.sitToTable();
@@ -544,13 +701,15 @@ export async function testGen1CartBattle(check) {
         ));
         const bank3TailUntouched = !bank3 || variantLink.sram[3]
             .subarray(variant.rngMetadataSaveAddress - 0xA000).every((byte) => byte === 0);
-        check(variantBot.vcRound?.launched
+        check(variantLink.colosseumBlocks.length === 1
+            && variantLink.colosseumBlocks[0].length === 226 + (variant.language === 'ja' ? 353 : 418)
+            && variantBot.vcRound?.launched
             && overlayPartsWritten && saveRegionsUntouched && bank3TailUntouched
             && variantLink.execBank === variant.overlayEntryBank
             && variantLink.serialPartyWrites.at(-1)?.join() === bridge.wirePartyForCartridge(threeDs, variant).join()
             && variantLink.exitWrites.at(-1)?.join() === variant.exit.slice(1).join()
             && variantLink.rngWrites.at(-1)?.join() === initial.join(),
-        `${variant.id}: launch writes each overlay bank, selects bank 0, and sends the target party and RNG state`);
+        `${variant.id}: Colosseum trigger, launch overlay writes, party transfer and RNG setup all match`);
     }
 
     // ---- interrupted setup returns to the Trade Center without touching the save
@@ -558,9 +717,11 @@ export async function testGen1CartBattle(check) {
     for (const variant of Object.values(catalogue)) {
         const abortLink = new FakeCartridgeLink({ loader: variant.loader, payload: variant });
         writeVariantCartridge(abortLink, variant, cartridge);
-        const abortBot = new bridge.Gen1CartBattle({ gbLink: { passiveLink: abortLink }, seed: RED_SEED });
+        const abortBot = new bridge.Gen1CartBattle({
+            gbLink: { passiveLink: abortLink }, seed: RED_SEED, entry: 'colosseum',
+        });
         const abortVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
-        const abortGb = new FakeProtocol();
+        const abortGb = new FakeProtocol(null, null, LANGUAGE_CODE[variant.language]);
         let peerFllReady;
         const peerFll = new Promise((resolve) => { peerFllReady = resolve; });
         let storedFll = null;

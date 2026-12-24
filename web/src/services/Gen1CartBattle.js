@@ -4,9 +4,9 @@
  * The 3DS runs the Virtual Console's own Gen 1 RNG (seeded once per wireless
  * session). A stock cartridge normally uses the ten numbers exchanged at the
  * Cable Club, which cannot reproduce that generator. This module bootstraps
- * the stock cartridge with Poke Transporter GB's universal ACE payload, loads
- * a resident RAM loader, installs a banked battle overlay in unused SRAM tails,
- * and starts the battle against the party read from the 3DS. The overlay
+ * the stock cartridge from its Colosseum table, loads a resident RAM loader,
+ * installs a banked battle overlay in unused SRAM tails, and starts the battle
+ * against the party read from the 3DS. The overlay
  * replaces every BattleRandom path with the VC generator and saves the
  * ten-byte RNG metadata for rematches in the same session.
  *
@@ -15,7 +15,12 @@
  * delivery before any cartridge-specific payload is sent.
  */
 
-import { GEN1_BATTLE_PAYLOADS as PAYLOADS, UNIVERSAL } from './Gen1BattlePayload.js?v=112';
+import {
+    GEN1_BATTLE_PAYLOADS as PAYLOADS,
+    GEN1_COLOSSEUM_PROFILES,
+    GEN1_UNIVERSAL_LOADER,
+    UNIVERSAL,
+} from './Gen1BattlePayload.js?v=112';
 import { RBYUtils } from './RBYUtils.js?v=108';
 
 const FD = 0xFD;
@@ -26,6 +31,8 @@ const RNG_META_LENGTH = 10;
 const ACK_BYTES = 48;
 const STOP_POLL_MS = 25;
 const ABORT_WAIT_MS = 2500;
+
+const LANGUAGE_KEYS = { 1: 'ja', 2: 'en', 3: 'fr', 4: 'it', 5: 'de', 7: 'es' };
 
 const concat = (...parts) => {
     let length = 0;
@@ -67,6 +74,59 @@ export function buildAcePrefix() {
         repeat(0x01, 3),
         Uint8Array.of(0x00),
     );
+}
+
+/**
+ * Build the three normal Gen 1 Colosseum sections whose peer-party payload
+ * carries the language-family ACE trigger.  The leading FD lets the stock
+ * Serial_ExchangeBytes leave its ignore-preamble loop; the second group is the
+ * section preamble the cartridges themselves expect.
+ */
+export function buildColosseumBlock(profile) {
+    if (!profile || !profile.party || profile.party.length !== profile.rawLength) {
+        throw new Error('The Colosseum trigger party is incomplete.');
+    }
+    const wire = Uint8Array.from(profile.party);
+    const patches = new Uint8Array(PATCH_LENGTH);
+    RBYUtils.createPatchesData(wire, patches, false);
+    const party = colosseumPartyForCartridge(wire, profile);
+    return concat(
+        Uint8Array.of(FD), repeat(FD, 7), repeat(0x11, 10),
+        Uint8Array.of(FD), repeat(FD, 6), party,
+        Uint8Array.of(FD), repeat(FD, 3), patches,
+    );
+}
+
+/** Compress a normalized trigger wire into the bytes a Japanese link receives. */
+export function colosseumPartyForCartridge(wire, profile) {
+    if (!wire || wire.length !== 418 || !profile || typeof profile.cartridgeLength !== 'number') {
+        throw new Error('The Colosseum trigger wire is incomplete.');
+    }
+    if (profile.trainerNameLength === 11 && profile.monsterNameLength === 11) {
+        if (profile.cartridgeLength !== wire.length) throw new Error('The Western trigger length is inconsistent.');
+        return Uint8Array.from(wire);
+    }
+    if (profile.trainerNameLength !== 6 || profile.monsterNameLength !== 6
+        || profile.cartridgeLength !== 353) {
+        throw new Error('Unsupported cartridge name layout in the Colosseum trigger.');
+    }
+    const out = new Uint8Array(profile.cartridgeLength);
+    out.set(wire.subarray(0, 5), 0);
+    out[5] = wire[10];
+    out.set(wire.subarray(11, 283), 6);
+    let at = 278;
+    for (const base of [283, 349]) {
+        for (let i = 0; i < 6; i++) {
+            const from = base + i * 11;
+            out.set(wire.subarray(from, from + 5), at);
+            at += 5;
+            out[at++] = wire[from + 10];
+        }
+    }
+    out.set(wire.subarray(415, 418), at);
+    at += 3;
+    if (at !== out.length) throw new Error('The Japanese trigger party has the wrong length.');
+    return out;
 }
 
 /** Confirms the cartridge-specific payload from the ACE checksum exchange. */
@@ -241,22 +301,37 @@ export function decodeProtocolParty(protocol) {
 const validPartyCount = (raw) => raw && raw.length === PARTY_LENGTH && raw[11] >= 1 && raw[11] <= 6;
 
 /**
- * Orchestrates the payload around two normal RBYBattling instances. The 3DS
- * stays in the Colosseum and the cartridge stays in the Trade Center for ACE;
- * the cartridge is launched directly into the battle once the 3DS party is
- * available. After that, the ordinary buffered action relay carries each turn.
+ * Orchestrates the payload around two normal RBYBattling instances. Both games
+ * sit at the Colosseum table; the stock cartridge's own text engine triggers
+ * the loader, and the cartridge is launched directly into battle once the
+ * 3DS party is available. After that, the ordinary buffered action relay
+ * carries each turn.
  */
 export class Gen1CartBattle {
-    constructor({ gbLink, seed, session = null, stopped = () => false, onStatus = null, log = () => {} }) {
+    constructor({
+        gbLink,
+        seed,
+        session = null,
+        language = 2,
+        entry = 'colosseum',
+        stopped = () => false,
+        onStatus = null,
+        log = () => {},
+    }) {
         if (!gbLink?.passiveLink) {
             throw new Error('Stock Gen 1 battles need the GB-Link passive link (firmware 3.0 or newer).');
         }
         if (seed === null || seed === undefined) {
             throw new Error('The GB-Link board did not report the virtual session battle seed.');
         }
+        if (entry !== 'colosseum' && entry !== 'trade') {
+            throw new Error(`Unsupported Gen 1 cartridge battle entry ${entry}.`);
+        }
         this.passive = gbLink.passiveLink;
         this.seed = seed >>> 0;
         this.session = session;
+        this.language = language;
+        this.entry = entry;
         this.externalStopped = stopped;
         this.onStatus = onStatus;
         this.log = log;
@@ -269,6 +344,7 @@ export class Gen1CartBattle {
         this.closed = false;
         this.abortingUntil = 0;
         this.payload = null;
+        this.colosseumProfile = null;
     }
 
     _stopped() {
@@ -324,6 +400,14 @@ export class Gen1CartBattle {
     attach(vcProtocol, gbProtocol) {
         this.vc = vcProtocol;
         this.gb = gbProtocol;
+        if (gbProtocol.language !== undefined) this.language = gbProtocol.language;
+        if (this.entry === 'colosseum') {
+            const key = LANGUAGE_KEYS[this.language];
+            this.colosseumProfile = GEN1_COLOSSEUM_PROFILES[key] ?? null;
+            if (!this.colosseumProfile) {
+                throw new Error('The Game Boy language has no Gen 1 Colosseum trigger.');
+            }
+        }
 
         const vcSit = vcProtocol.sitToTable.bind(vcProtocol);
         const vcBuffered = vcProtocol.bufferedBattle.bind(vcProtocol);
@@ -478,8 +562,11 @@ export class Gen1CartBattle {
     }
 
     async _prepareCartridge(round) {
-        this._status('gb', 'Go to the trade table on the Game Boy',
-            'In the Trade Center, sit at the trade table and press A. Keep the Game Boy on the Please wait screen.', 'active');
+        const colosseum = this.entry === 'colosseum';
+        this._status('gb', colosseum ? 'Sit at the battle table on the Game Boy' : 'Go to the trade table on the Game Boy',
+            colosseum
+                ? 'In the Colosseum, sit at the battle table and press A. Both games use the colosseum table.'
+                : 'In the Trade Center, sit at the trade table and press A. Keep the Game Boy on the Please wait screen.', 'active');
         this._status('vc', 'Sit at the battle table on the 3DS',
             'The 3DS stays in the Colosseum while the stock cartridge receives its code.', 'active');
 
@@ -495,19 +582,39 @@ export class Gen1CartBattle {
             if (answer === FD) break;
         }
 
-        const aceReplies = await this._stream(buildAcePrefix());
-        const rom = identifyAceRom(aceReplies);
-        if (!rom) {
-            throw new Error('This cartridge ROM is not supported by the Gen 1 battle payload. Reset the cartridge to cancel it.');
+        let rom;
+        let payload;
+        if (colosseum) {
+            if (!this.colosseumProfile) {
+                throw new Error('The Game Boy language has no Gen 1 Colosseum trigger.');
+            }
+            await this._stream(buildColosseumBlock(this.colosseumProfile));
+            this._status('gb', 'Installing the RNG bridge…', 'Keep the Game Boy in the Colosseum.', 'active');
+            await this._stream(concat(GEN1_UNIVERSAL_LOADER, repeat(NO_INPUT, ACK_BYTES)));
+            const checksumBytes = await this._readMemory(0x014E, 2);
+            const checksum = (checksumBytes[0] << 8) | checksumBytes[1];
+            payload = PAYLOADS[checksum];
+            if (!payload) {
+                throw new Error('This cartridge ROM is not supported by the Gen 1 battle payload. Reset the cartridge to cancel it.');
+            }
+            const expectedLanguage = LANGUAGE_KEYS[this.language];
+            if (payload.language !== expectedLanguage) {
+                throw new Error(`The cartridge is ${payload.language.toUpperCase()}, but the Game Boy language was set to ${expectedLanguage.toUpperCase()}.`);
+            }
+            rom = { checksum, name: payload.name, payload };
+        } else {
+            const aceReplies = await this._stream(buildAcePrefix());
+            rom = identifyAceRom(aceReplies);
+            if (!rom) {
+                throw new Error('This cartridge ROM is not supported by the Gen 1 battle payload. Reset the cartridge to cancel it.');
+            }
+            payload = rom.payload;
+            await this._installLoader(payload);
         }
-        const payload = rom.payload;
         this.payload = payload;
         round.payload = payload;
         this.log(`stock cartridge identified as ${rom.name}`);
         round.rom = rom;
-
-        await this._installLoader(payload);
-        this._status('gb', 'Installing the RNG bridge…', 'Keep the Game Boy at the trade table.', 'active');
 
         // Read saved metadata before setup consumes the matching healed-party
         // backup for a same-room rematch.
@@ -525,6 +632,8 @@ export class Gen1CartBattle {
         // records the interrupted-battle marker in the unused SRAM tail, and
         // returns to the loader without changing the save or Hall of Fame.
         await this._writeMemory(payload.setupAddress, payload.setup.slice(1));
+        await this._writeMemory(payload.setupMapAddress,
+            Uint8Array.of(colosseum ? 0xF0 : 0xEF));
         await this._exec(payload.setupAddress);
         this.pendingSetupRound = round;
 
@@ -552,8 +661,10 @@ export class Gen1CartBattle {
         this._gbSendP1(round.randomList);
 
         this.vc.storedPeerFll = buildPartyFll(gbcRaw);
+        this._status('gb', 'Game Boy is waiting for the 3DS',
+            'The garbled Colosseum text is expected. Keep the Game Boy here while the 3DS opens and leaves its placeholder battle.', 'active');
         this._status('vc', 'Sit at the battle table on the 3DS',
-            'The game will use the cartridge party once both games sit at their tables.', 'active');
+            'The 3DS opens a placeholder battle first. Pick any action, then RUN/FLEE to continue.', 'active');
         round.revealVcGate();
 
         const threeDsRaw = await this._waitFor(round.vcParty);

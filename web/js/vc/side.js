@@ -47,7 +47,7 @@ function roomLanguage(commId) {
 // The trade code's kinds of status, as this page's tones.
 const TONES = { success: 'good', error: 'bad', warning: 'warn', active: '' };
 
-const loadTrade = () => Promise.all([
+export const loadTrade = () => Promise.all([
     import('../../src/services/WebSocketClient.js?v=108'),
     import('../../src/services/TradingProtocol.js?v=108'),
     import('../../src/services/RBYTrading.js?v=108'),
@@ -58,7 +58,8 @@ const loadTrade = () => Promise.all([
     import('../../src/services/VcConnection.js?v=108'),
     import('../../src/services/VcTrading.js?v=108'),
     import('../../src/services/RBYCableClub.js?v=108'),
-]).then(([ws, protocol, rbyTrade, gscTrade, gscTradeKor, rbyBattle, gscBattle, connection, vcTrading, cableClub]) => ({
+    import('./cable-club.js'),
+]).then(([ws, protocol, rbyTrade, gscTrade, gscTradeKor, rbyBattle, gscBattle, connection, vcTrading, rbyCableClub, cableClub]) => ({
     WebSocketClient: ws.WebSocketClient,
     TradingProtocol: protocol.TradingProtocol,
     RBYTrading: rbyTrade.RBYTrading,
@@ -70,8 +71,9 @@ const loadTrade = () => Promise.all([
     useVcForTrade: vcTrading.useVcForTrade,
     useVcForBattle: vcTrading.useVcForBattle,
     enterVcCableClub: vcTrading.enterVcCableClub,
-    enterRbyCableClub: cableClub.enterRbyCableClub,
-    linkMenuChoice: cableClub.linkMenuChoice,
+    enterRbyCableClub: rbyCableClub.enterRbyCableClub,
+    linkMenuChoice: rbyCableClub.linkMenuChoice,
+    meetAtLinkMenu: cableClub.meetAtLinkMenu,
 }));
 
 let emulatorModules = null;
@@ -351,8 +353,8 @@ export function createVcSide(host) {
 
     // The 3DS and the Game Boy on the GB-Link as two players in a room in this page, each with the trade code the Pokémon page
     // gives its player. The board joins the 3DS's room first: the room's game tells the generation both play, and in Gen 2 the
-    // room is the Trade Center or the Colosseum. In Gen 1 the 3DS picks the room; the Game Boy enters the Trade Center for both
-    // trades and the stock-cartridge battle payload, while a Gen 1 battle leaves the 3DS in the Colosseum.
+    // room is the Trade Center or the Colosseum. In Gen 1 both games wait at the Cable Club room menu and either player may
+    // choose; Trade Center takes the existing trade path, while Colosseum launches the stock-cartridge battle payload there.
     async function startComputer() {
         if (busy() || runBlocker('computer')) return;
         const board = await readyBoard('computer');
@@ -398,30 +400,44 @@ export function createVcSide(host) {
                     if (!kind) throw new Error(`the 3DS's room (${(room.commId ?? 0).toString(16).padStart(8, '0')}) is not a Trade Center or a Colosseum this page knows`);
                     log(`the 3DS's room is a Gen 2 game's ${ROOMS[kind]}`);
                 } else {
-                    // Gen 1 rooms do not say whether they trade or battle. The 3DS picks the room first; the
-                    // Game Boy always goes to the Trade Center, because that is where a stock cartridge accepts
-                    // the universal ACE payload. A Gen 1 battle then leaves the 3DS in the Colosseum and launches
-                    // the cartridge directly into battle from that Trade Center ACE.
+                    // Gen 1 rooms do not say whether they trade or battle. Both games wait at the room menu;
+                    // the first player to choose is followed by the other, and the chosen room decides the path.
                     Object.assign(run, {
-                        headline: 'Pick the Cable Club room on the 3DS',
-                        hint: 'Choose Trade Center to trade, or Colosseum to battle with the Game Boy.',
+                        headline: 'Pick the Cable Club room on either console',
+                        hint: 'Both games wait at the room menu. Either player can choose Trade Center or Colosseum first.',
                     });
                     Object.assign(run.gb, {
                         headline: 'Talk to the Cable Club receptionist on the Game Boy',
-                        hint: 'Stay on the room menu: the page will choose Trade Center for the stock cartridge.',
+                        hint: 'Stay on the room menu, or pick first: the 3DS will follow your choice.',
                     });
                     host.render();
-                    const entered = await m.enterVcCableClub(connection, { stopped: () => Boolean(run.stopped), pick: () => null });
-                    if (!entered || run.stopped) return;
-                    const chosen = m.linkMenuChoice(entered.selection);
-                    if (chosen === 'cancel') {
-                        Object.assign(run, { headline: 'Cancelled at the Cable Club menu', hint: '', tone: '' });
-                        Object.assign(run.gb, { headline: 'The 3DS cancelled at the Cable Club menu', hint: '', tone: '' });
-                        log('the 3DS cancelled at the Cable Club menu');
+                    const met = await m.meetAtLinkMenu(m, connection, gbLink, {
+                        stopped: () => Boolean(run.stopped),
+                        onPick: (who, choice) => log(`${who} picked ${choice === 'battle' ? 'the Colosseum' : choice === 'trade' ? 'the Trade Center' : 'Cancel'}`),
+                    });
+                    if (!met || run.stopped) return;
+                    if (met.mixed) {
+                        const roomName = { link: 'Trade Center', trade: 'Trade Center', battle: 'Colosseum' };
+                        log(`the consoles picked different rooms: 3DS ${roomName[met.mixed.vc]}, Game Boy ${roomName[met.mixed.gb]}`);
+                        Object.assign(run, {
+                            headline: 'The consoles picked different rooms',
+                            hint: 'Exit the Cable Club on both consoles, then try again with the same room.', tone: 'bad',
+                        });
+                        Object.assign(run.gb, {
+                            headline: 'The consoles picked different rooms',
+                            hint: 'Exit the Cable Club on both consoles, then try again with the same room.', tone: 'bad',
+                        });
+                        host.render();
                         return;
                     }
-                    kind = chosen === 'battle' ? 'battle' : 'link';
-                    game = entered.game;
+                    if (met.choice === 'cancel') {
+                        Object.assign(run, { headline: 'Cancelled at the Cable Club menu', hint: '', tone: '' });
+                        Object.assign(run.gb, { headline: 'Cancelled at the Cable Club menu', hint: '', tone: '' });
+                        log('both consoles cancelled at the Cable Club menu');
+                        return;
+                    }
+                    kind = met.choice === 'battle' ? 'battle' : 'link';
+                    game = met.game;
                     if (kind === 'battle') {
                         if (!adapter.passive) {
                             throw new Error('A Gen 1 battle with a stock cartridge needs GB-Link firmware 3.0 or newer for passive link mode.');
@@ -433,25 +449,16 @@ export function createVcSide(host) {
                         }
                         ({ seed, session } = found);
                     }
-                    log(`the 3DS picked the ${ROOMS[kind]}`);
+                    log(`both consoles entered the ${ROOMS[kind]}`);
                     Object.assign(run, {
                         headline: kind === 'battle' ? 'Picked the Colosseum' : 'Picked the Trade Center',
                         hint: '',
                     });
                     Object.assign(run.gb, {
-                        headline: 'Talk to the Cable Club receptionist on the Game Boy',
-                        hint: 'The page will choose Trade Center so the cartridge can connect.',
+                        headline: kind === 'battle' ? 'Go to the battle table on the Game Boy' : 'Go to the Trade Center on the Game Boy',
+                        hint: '',
                     });
                     host.render();
-                    const gbPick = await m.enterRbyCableClub(gbLink, {
-                        stopped: () => Boolean(run.stopped),
-                        pick: () => 0xD4,
-                        onPick: (selection) => gbLog(selection === 0xD4 ? 'the Game Boy picked the Trade Center' : 'the Game Boy cancelled at the Cable Club menu'),
-                    });
-                    if (gbPick === null || run.stopped) return;
-                    if (m.linkMenuChoice(gbPick) !== 'trade') {
-                        throw new Error('Select the Trade Center on the Game Boy so the stock cartridge can receive the payload.');
-                    }
                 }
                 run.kind = kind;
                 const [ws, gbWs] = joinRoom(m.WebSocketClient, gen, kind === 'battle');
@@ -466,6 +473,8 @@ export function createVcSide(host) {
                         gbLink,
                         seed,
                         session,
+                        language: gbProtocol.language,
+                        entry: 'colosseum',
                         stopped: () => Boolean(run.stopped),
                         log: gbLog,
                         onStatus: (side, view) => {
@@ -480,7 +489,7 @@ export function createVcSide(host) {
                 Object.assign(run, { players, sockets: [ws, gbWs] });
                 if (!inRoom) run.gb.headline = 'Go to the Cable Club on the Game Boy';
                 else Object.assign(run.gb, {
-                    headline: gen === 1 && kind === 'battle' ? 'Go to the trade table on the Game Boy'
+                    headline: gen === 1 && kind === 'battle' ? 'Sit at the battle table on the Game Boy'
                         : kind === 'battle' ? 'Sit at the battle table on the Game Boy' : 'Walk to the trade table on the Game Boy',
                     hint: '',
                 });

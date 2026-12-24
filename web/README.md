@@ -72,10 +72,12 @@ partner that stops answering.
    board has joined the 3DS's room, the page links the two games for that room's generation,
    and in Gold, Silver and Crystal for its Trade Center or Colosseum, as two players in a room
    on https://pokemon.gblink.io would be, with no server. In Red, Blue and Yellow both consoles
-   wait at the Cable Club menu, and the 3DS picks the room first; the Game Boy goes to the
-   Trade Center. For a supported stock Gen 1 cartridge battle, the page identifies the ROM
-   checksum, sends that variant's universal ACE and RNG overlay through the Trade Center
-   entry, and launches the cartridge while the 3DS stays in the Colosseum. All catalogued
+   wait at the Cable Club menu, and either player can choose first. Trade Center follows the
+   normal trade path; Colosseum puts both games in the Colosseum and uses its battle table for
+   the synchronized battle. For a supported stock Gen 1 cartridge battle, the page uses the
+   cartridge's own Colosseum battle text routine to enter the language-specific loader,
+   identifies the ROM checksum, and loads the variant's RNG overlay into unused SRAM tails.
+   All catalogued
    English, French, German, Spanish, Italian and Japanese Red, Blue and Yellow variants are
    supported. This needs GB-Link firmware 3.0 or newer for passive mode and 2.3.5 or newer for
    the 3DS session seed. After *Stop* the board goes back to its Switch mode.
