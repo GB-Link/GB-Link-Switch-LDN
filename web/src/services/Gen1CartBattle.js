@@ -302,10 +302,10 @@ const validPartyCount = (raw) => raw && raw.length === PARTY_LENGTH && raw[11] >
 
 /**
  * Orchestrates the payload around two normal RBYBattling instances. Both games
- * sit at the Colosseum table; the stock cartridge's own text engine triggers
- * the loader, and the cartridge is launched directly into battle once the
- * 3DS party is available. After that, the ordinary buffered action relay
- * carries each turn.
+ * sit at the Colosseum table; the 3DS can enter and leave its placeholder
+ * battle while the stock cartridge's text engine triggers the loader. The
+ * cartridge is launched into the synchronized battle once the 3DS party is
+ * available, and the ordinary buffered action relay carries each turn.
  */
 export class Gen1CartBattle {
     constructor({
@@ -357,7 +357,6 @@ export class Gen1CartBattle {
     }
 
     _makeRound(number) {
-        let releaseGate;
         let resolveParty;
         let rejectParty;
         let resolveNext;
@@ -367,10 +366,8 @@ export class Gen1CartBattle {
             gbUsed: false,
             vcDone: false,
             gbDone: false,
-            vcGate: new Promise((resolve) => { releaseGate = resolve; }),
             vcParty: new Promise((resolve, reject) => { resolveParty = resolve; rejectParty = reject; }),
             next: new Promise((resolve) => { resolveNext = resolve; }),
-            revealVcGate: () => releaseGate(),
             giveVcParty: (party) => resolveParty(party),
             failVcParty: (error) => rejectParty(error),
             resolveNext: (next) => resolveNext(next),
@@ -422,8 +419,8 @@ export class Gen1CartBattle {
 
         vcProtocol.sitToTable = async (initialSending = 0) => {
             if (!this.vcRound || this.vcRound.vcDone) this.vcRound = await this._takeRound('vc');
-            const round = this.vcRound;
-            await round.vcGate;
+            this._status('vc', 'Sit at the battle table on the 3DS',
+                'If the game opens a placeholder battle, pick any action and RUN/FLEE. The Game Boy can prepare at the same time.', 'active');
             return vcSit(initialSending);
         };
 
@@ -567,8 +564,6 @@ export class Gen1CartBattle {
             colosseum
                 ? 'In the Colosseum, sit at the battle table and press A. Both games use the colosseum table.'
                 : 'In the Trade Center, sit at the trade table and press A. Keep the Game Boy on the Please wait screen.', 'active');
-        this._status('vc', 'Sit at the battle table on the 3DS',
-            'The 3DS stays in the Colosseum while the stock cartridge receives its code.', 'active');
 
         const passive = this.passive;
         await passive.setIdleByte(NO_INPUT);
@@ -660,12 +655,8 @@ export class Gen1CartBattle {
         this.gbRound = round;
         this._gbSendP1(round.randomList);
 
-        this.vc.storedPeerFll = buildPartyFll(gbcRaw);
         this._status('gb', 'Game Boy is waiting for the 3DS',
             'The garbled Colosseum text is expected. Keep the Game Boy here while the 3DS opens and leaves its placeholder battle.', 'active');
-        this._status('vc', 'Sit at the battle table on the 3DS',
-            'The 3DS opens a placeholder battle first. Pick any action, then RUN/FLEE to continue.', 'active');
-        round.revealVcGate();
 
         const threeDsRaw = await this._waitFor(round.vcParty);
         if (!validPartyCount(threeDsRaw)) throw new Error('The 3DS party could not be prepared for the cartridge.');

@@ -204,8 +204,8 @@ export class VcGame {
     /**
      * Gen 1's link menu (Serial_ExchangeLinkMenuSelection): `pick()` (D0 | cursor, plus 04 with A pressed), or nothing pressed here
      * (D0) while it gives null, twice and a 00, a frame apart. Resolves with the selection both games go with: the other game's when
-     * its player pressed first, else ours, which it takes even when its player pressed in the same exchange (the clocking side's
-     * choice wins). A game that takes ours has sent its own cursor, unpressed, by then: not where it goes.
+     * its player pressed first, else ours. When ours pressed first, one extra choice transfer after the normal three-byte call covers
+     * a 3DS whose own call is offset in the stream, without requiring the 3DS to echo the choice after it has left the menu.
      */
     async followLinkMenu(pick) {
         for (;;) {
@@ -213,10 +213,16 @@ export class VcGame {
             const replies = [];
             for (const byte of [ours, ours, 0x00]) {
                 await this.frame();
-                replies.push(await this.exchangeByte(byte));
+                replies.push(ours & 0x0C ? await this.transfer(byte) : await this.exchangeByte(byte));
             }
             const theirs = replies.slice(1).find((reply) => (reply & 0xF0) === 0xD0);
             if (theirs === undefined || !((theirs | ours) & 0x0C)) continue;
+            if (ours & 0x0C) {
+                // transfer() has one byte of cable lag: this sets the skip byte,
+                // and the final transfer below shifts out one more copy of ours.
+                await this.frame();
+                await this.transfer(ours);
+            }
             await this.frames(2);
             await this.transfer(NO_DATA);
             return (ours & 0x0C) ? ours : theirs;

@@ -319,7 +319,8 @@ on the page if they differ.
 Trades and battles that the page carries are buffered: when a game first shows a ghost trade, pick
 CANCEL; in a Gen 1 ghost battle, pick any action and then RUN/FLEE. The Game Boy briefly shows
 garbled text from the Colosseum trigger, then clears the screen and displays its localized
-**PLEASE WAIT!** message while the 3DS opens that placeholder battle.
+**PLEASE WAIT!** message. The 3DS can open and leave that placeholder battle as soon as it
+reaches the battle table, while the Game Boy prepares the cartridge.
 CANCEL in the trade menu always takes you out
 of it. When the other player cancels, the page says so: pick CANCEL too, then sit at the
 table again to trade.

@@ -171,6 +171,7 @@ class FakeProtocol {
         this.stopTrade = false;
         this.sitCalls = [];
         this.bufferedCalls = 0;
+        this.bufferedResult = true;
         this.doBattleCalls = [];
         this.fedSections = [];
         this.p1Random = null;
@@ -183,7 +184,7 @@ class FakeProtocol {
     }
 
     async sitToTable(initial = 0) { this.sitCalls.push(initial); return true; }
-    async bufferedBattle() { this.bufferedCalls++; return true; }
+    async bufferedBattle() { this.bufferedCalls++; return this.bufferedResult; }
     async doBattle(close = false) { this.doBattleCalls.push(close); }
     async readSection() { return null; }
     async getRandomBattle() { return Uint8Array.from(this.random); }
@@ -200,6 +201,7 @@ export async function testGen1CartBattle(check) {
     const { RBYUtils } = await import('../src/services/RBYUtils.js');
     const { linkMenuChoice } = await import('../src/services/RBYCableClub.js');
     const { meetAtLinkMenu } = await import('../js/vc/cable-club.js');
+    const { VcGame } = await import('../src/services/VcGame.js');
     const { loadTrade } = await import('../js/vc/side.js');
     const catalogue = payload.GEN1_BATTLE_PAYLOADS;
     const { UNIVERSAL, GEN1_UNIVERSAL_LOADER, GEN1_COLOSSEUM_PROFILES } = payload;
@@ -267,6 +269,28 @@ export async function testGen1CartBattle(check) {
     const stoppedMenu = await menuRace({ stop: true });
     check(stoppedMenu === null, 'stopping while the room menus wait ends the link promptly');
 
+    {
+        let outgoing = 0xD0;
+        let received = [0xD0, 0xD0];
+        let adopted = false;
+        const exchange = async (sent) => {
+            const reply = outgoing;
+            received.push(sent);
+            if (received.length === 3) {
+                const pressed = received.slice(1).find((byte) => (byte & 0xF0) === 0xD0 && (byte & 0x0C));
+                if (!adopted && pressed !== undefined) adopted = true;
+                received = [];
+            }
+            return reply;
+        };
+        const game = new VcGame(exchange);
+        game.frame = async () => {};
+        game.frames = async () => {};
+        const followed = await game.followLinkMenu(() => 0xD5);
+        check(followed === 0xD5 && adopted,
+            'the 3DS menu keeps receiving a Game Boy choice long enough to see it in a kept slot');
+    }
+
     // ---- generated payload and fixed interface
 
     const redBank0 = P.overlayBanks.find((part) => part.bank === 0);
@@ -294,12 +318,13 @@ export async function testGen1CartBattle(check) {
         && P.rngMetadataSaveBank === 3
         && P.rngMetadataSaveAddress + P.rngStateLength <= P.partyBackupSaveAddress
         && P.partyBackupSaveAddress + P.partyBackupLength === 0xC000
-        && P.battleBackupMarkerAddress === 0xBFFE
+        && P.battleBackupMarkerAddress === P.rngMetadataSaveAddress - 2
+        && P.battleBackupMarkerAddress + 2 <= P.rngMetadataSaveAddress
         && (!redBank3 || redBank3.address + redBank3.length <= P.rngMetadataSaveAddress),
     'bank 3 keeps overlay code, metadata, party backup and marker in separate regions');
     check(UNIVERSAL.length === 636 && LOADER.length === 256 && GEN1_UNIVERSAL_LOADER.length === 256
         && GEN1_UNIVERSAL_LOADER.every((byte, i) => byte === LOADER[i])
-        && SETUP.length === 242 && LAUNCH.length === 493 && EXIT.length === 85 && OVERLAY.length === 6541
+        && SETUP.length === 242 && LAUNCH.length === 493 && EXIT.length === 92 && OVERLAY.length === 6541
         && COLOSSEUM.length === 39,
         'generated payload sizes match the manifest');
     check(P.pleaseWaitText.length === 13 && P.pleaseWaitText.at(-1) === 0x50
@@ -560,9 +585,17 @@ export async function testGen1CartBattle(check) {
     bot.attach(vc, gb);
 
     const vcSit = vc.sitToTable();
-    const gbSit = gb.sitToTable();
     await vcSit;
-    check(vc.sitCalls.length === 1, 'the 3DS waits at the Colosseum table until the cartridge is prepared');
+    check(vc.sitCalls.length === 1 && fakeLink.colosseumBlocks.length === 0,
+        'the 3DS can sit at the Colosseum table before the cartridge is prepared');
+    vc.bufferedResult = false;
+    check(await vc.bufferedBattle() === false, 'the 3DS takes its placeholder party before cartridge setup');
+    await vc.doBattle(true);
+    check(vc.doBattleCalls.at(-1) === true && fakeLink.colosseumBlocks.length === 0
+        && bot.vcRound?.vcDone === false,
+    'the 3DS can leave its placeholder battle before cartridge setup');
+    const gbSit = gb.sitToTable();
+    await gbSit;
     check(fakeLink.colosseumBlocks.length === 1 && fakeLink.colosseumBlocks[0].length === 644
         && fakeLink.loaderInstalled,
     'the Colosseum cartridge receives the language trigger blocks and resident loader');
@@ -571,13 +604,12 @@ export async function testGen1CartBattle(check) {
     check(fakeLink.setupMaps.at(-1)?.join() === '240',
         'setup receives the Colosseum map before launching the battle');
     check(gb.p1Random?.length === 10, 'the Game Boy sends the room RNG list as Player 1');
-    check(await vc.bufferedBattle(), 'the 3DS completes its first buffered transfer');
-    await gbSit;
     check(bot.vcRound?.launched && fakeLink.launches === 1, 'the prepared cartridge launches directly into the first battle');
     check(fakeLink.rngWrites[0]?.join() === initial.join(), 'the first battle gets the initial seed and zero list index');
 
-    await vc.doBattle(true);
-    check(bot.vcRound?.vcDone === false, 'the 3DS placeholder pass does not finish the round');
+    vc.bufferedResult = true;
+    await vc.sitToTable();
+    check(await vc.bufferedBattle(), 'the 3DS completes its real buffered pass');
     await gb.doBattle(false);
     await vc.doBattle(false);
     check(bot.vcRound?.vcDone && bot.vcRound?.gbDone, 'the real buffered pass finishes a round only after both games return');
@@ -585,17 +617,22 @@ export async function testGen1CartBattle(check) {
     const rematchVcSit = vc.sitToTable();
     await tick();
     check(bot.vcRound.number === 1, 'a second sit moves to the next round');
+    vc.bufferedResult = false;
+    check(await vc.bufferedBattle() === false, 'the rematch starts with the 3DS placeholder pass');
+    await vc.doBattle(true);
     const rematchGbSit = gb.sitToTable();
     await rematchVcSit;
-    check(await vc.bufferedBattle(), 'the 3DS completes the rematch buffered transfer');
     await rematchGbSit;
     const resumedWrite = fakeLink.rngWrites.at(-1);
     check(resumedWrite?.slice(0, 5).join() === '121,88,55,22,5' && resumedWrite?.[5] === 0
         && resumedWrite?.slice(6).join() === seedBytes.join(),
     'a rematch keeps the continued LCG state and resets the RNG list index to zero');
+    vc.bufferedResult = true;
+    await vc.sitToTable();
+    check(await vc.bufferedBattle(), 'the 3DS completes its real rematch transfer');
     await vc.doBattle(false);
     await gb.doBattle(false);
-    check(vc.bufferedCalls === 2, 'the 3DS completes its ghost and real buffered passes for each battle');
+    check(vc.bufferedCalls === 4, 'the 3DS completes its placeholder and real buffered passes for both battles');
 
     gb.lastRandom = Uint8Array.from(gb.random);
     const randomEcho = await gb.readSection(0, gb.random, true);
@@ -722,17 +759,10 @@ export async function testGen1CartBattle(check) {
         });
         const abortVc = new FakeProtocol(threeDs, bridge.encodeCartridgeParty);
         const abortGb = new FakeProtocol(null, null, LANGUAGE_CODE[variant.language]);
-        let peerFllReady;
-        const peerFll = new Promise((resolve) => { peerFllReady = resolve; });
-        let storedFll = null;
-        Object.defineProperty(abortVc, 'storedPeerFll', {
-            get: () => storedFll,
-            set: (value) => { storedFll = value; peerFllReady(); },
-        });
         abortBot.attach(abortVc, abortGb);
         const abortedSit = abortGb.sitToTable().catch((caught) => caught);
-        await peerFll;
-        await tick();
+        for (let i = 0; i < 1000 && !abortBot.gbRound; i++) await tick();
+        check(Boolean(abortBot.gbRound), `${variant.id}: setup reaches the 3DS-party wait`);
         await abortBot.stop();
         const stopError = await abortedSit;
         check(stopError?.isStop === true && abortBot.closed
